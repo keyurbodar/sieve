@@ -1,0 +1,155 @@
+/// Unit tests for `sieve.config` on an in-memory filesystem and environment.
+namespace sieve.config
+
+priv fn t_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, text)?
+}
+
+test "default config has generic defaults and no hardcoded pages or sources" {
+    let c = default_config()
+    assert c.db.driver == "sqlite"
+    assert c.db.path == "~/.local/share/sieve/sieve.db"
+    assert c.db.postgres_url_env == "SIEVE_DATABASE_URL"
+    assert c.server.http_listen == "127.0.0.1:8788"
+    assert c.server.api_token_env == "SIEVE_API_TOKEN"
+    assert c.leech.bin == "leech"
+    assert c.leech.cookies_path == "~/.config/leech/cookies.toml"
+    assert c.lint_rules_file is .None
+    assert c.pages.len() == 0
+    assert c.sources.len() == 0
+
+    let r = default_lint_rules()
+    assert r.banned_substrings.len() == 0
+    assert r.banned_regexes.len() == 0
+    assert r.max_handle_repeats == 0
+    assert !r.forbid_em_dash
+    assert r.check_blacklist
+}
+
+test "expand_tilde expands ~ and ~/ only when HOME is set" {
+    provide { std.sys.Env.Test } {
+        assert expand_tilde("~/x") == "~/x"
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert expand_tilde("~") == "/home/alice"
+        assert expand_tilde("~/cfg/sieve.toml") == "/home/alice/cfg/sieve.toml"
+        assert expand_tilde("~bob/cfg") == "~bob/cfg"
+        assert expand_tilde("/abs/path") == "/abs/path"
+    }
+}
+
+test "resolve_config_path follows explicit -> SIEVE_CONFIG -> default" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert resolve_config_path(.None) == "/home/alice/.config/sieve/sieve.toml"
+        std.sys.Env.Test.set("SIEVE_CONFIG", "~/env.toml")
+        assert resolve_config_path(.None) == "/home/alice/env.toml"
+        assert resolve_config_path(Option.Some("~/cli.toml")) == "/home/alice/cli.toml"
+    }
+}
+
+test "load_config returns defaults when missing and parses when present" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert load_config(.None)? == default_config()
+        t_write("/home/alice/.config/sieve/sieve.toml", "[server]\nhttp_listen = \"0.0.0.0:9000\"\n")?
+        let loaded = load_config(.None)?
+        assert loaded.server.http_listen == "0.0.0.0:9000"
+        assert loaded.db.driver == "sqlite"
+    }
+}
+
+test "parse_config reads pages, sources, headers, and lookups" {
+    let toml_text: str = "lint_rules_file = \"~/.config/sieve/rules.toml\"\n\n[db]\ndriver = \"sqlite\"\npath = \"/tmp/test.db\"\n\n[[pages]]\nname = \"alpha_daily\"\nhandle = \"@alpha_news\"\ntag = \"alpha\"\nrecap_window_hours = 48\nbullet = \"* \"\nmin_followers = 1000\nspotlight_cooldown_days = 7\nrules_file = \"/tmp/alpha_rules.toml\"\ntemplate_dir = \"/tmp/templates\"\n\n[[sources]]\nname = \"feed_one\"\nkind = \"rss\"\ntarget = \"https://example.invalid/feed.xml\"\ncron = \"*/30 * * * *\"\ntags = [\"alpha\", \"news\"]\nweight = 3\nlimit = 25\non_ingest = \"echo ok\"\nenabled = false\nheaders = { \"Accept\" = \"application/xml\", \"User-Agent\" = \"sieve-test\" }\n\n[[sources]]\nname = \"feed_two\"\nkind = \"http_json\"\ntarget = \"https://example.invalid/api.json\"\nheaders = [{ name = \"X-Key\", value = \"v1\" }]\n"
+    let cfg = parse_config(toml_text, "test.toml")?
+    assert cfg.db.path == "/tmp/test.db"
+    assert cfg.lint_rules_file == Option.Some("~/.config/sieve/rules.toml")
+    assert cfg.pages.len() == 1
+    assert cfg.sources.len() == 2
+
+    let .Some(p) = find_page(cfg, "alpha_daily") else {
+        assert false
+        return
+    }
+    assert p.handle == "@alpha_news"
+    assert p.tag == "alpha"
+    assert p.recap_window_hours == 48
+    assert p.bullet == "* "
+    assert p.min_followers == 1000
+    assert p.spotlight_cooldown_days == 7
+    assert p.rules_file == Option.Some("/tmp/alpha_rules.toml")
+    assert p.template_dir == Option.Some("/tmp/templates")
+    assert find_page(cfg, "missing") is .None
+
+    let .Some(s1) = find_source(cfg, "feed_one") else {
+        assert false
+        return
+    }
+    assert s1.kind == "rss"
+    assert s1.tags == ["alpha", "news"]
+    assert s1.weight == 3
+    assert s1.limit == 25
+    assert s1.on_ingest == Option.Some("echo ok")
+    assert !s1.enabled
+    assert s1.headers.len() == 2
+    assert s1.headers[0] == HeaderPair { name: "Accept", value: "application/xml" }
+
+    let .Some(s2) = find_source(cfg, "feed_two") else {
+        assert false
+        return
+    }
+    assert s2.enabled
+    assert s2.weight == 1
+    assert s2.limit == 50
+    assert s2.headers == [HeaderPair { name: "X-Key", value: "v1" }]
+    assert find_source(cfg, "nope") is .None
+}
+
+test "parse_config rejects malformed TOML, wrong types, and duplicate names" {
+    assert (try parse_config("not valid = [", "t")) is .Err(.Parse { .. })
+    assert (try parse_config("[db]\ndriver = 42\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("[[pages]]\nhandle = \"@x\"\n", "t")) is .Err(.Invalid { .. })
+    assert (try parse_config("[[sources]]\nname = \"a\"\nkind = \"rss\"\n", "t")) is .Err(.Invalid { .. })
+    let dup_pages = "[[pages]]\nname = \"p\"\n[[pages]]\nname = \"p\"\n"
+    assert (try parse_config(dup_pages, "t")) is .Err(.Invalid { .. })
+    let dup_sources = "[[sources]]\nname = \"s\"\nkind = \"rss\"\ntarget = \"u\"\n[[sources]]\nname = \"s\"\nkind = \"rss\"\ntarget = \"u\"\n"
+    assert (try parse_config(dup_sources, "t")) is .Err(.Invalid { .. })
+}
+
+test "parse_lint_rules and load_lint_rules support flat and sectioned TOML" {
+    let flat: str = "banned_substrings = [\"phrase one\", \"phrase two\"]\nmax_handle_repeats = 2\nforbid_em_dash = true\ncheck_blacklist = false\n\n[[banned_regexes]]\nname = \"no_hype\"\npattern = \"(?i)guaranteed\"\nseverity = \"warning\"\nmessage = \"avoid hype\"\n"
+    let r = parse_lint_rules(flat, "rules.toml")?
+    assert r.banned_substrings == ["phrase one", "phrase two"]
+    assert r.max_handle_repeats == 2
+    assert r.forbid_em_dash
+    assert !r.check_blacklist
+    assert r.banned_regexes == [LintRuleEntry {
+        name: "no_hype",
+        pattern: "(?i)guaranteed",
+        severity: "warning",
+        message: "avoid hype",
+    }]
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert load_lint_rules(.None)? == default_lint_rules()
+        t_write("/home/alice/r.toml", "[rules]\nforbid_em_dash = true\n")?
+        let from_file = load_lint_rules(Option.Some("~/r.toml"))?
+        assert from_file.forbid_em_dash
+        assert (try load_lint_rules(Option.Some("/missing.toml"))) is .Err(.Io { .. })
+    }
+}
+
+test "config_fingerprint detects file presence and content edits" {
+    provide { std.sys.MemFs } {
+        assert config_fingerprint("/nope.toml") is .None
+        t_write("/sieve.toml", "[db]\ndriver = \"sqlite\"\n")?
+        let fp1 = config_fingerprint("/sieve.toml")
+        assert fp1 is .Some(_)
+        t_write("/sieve.toml", "[db]\ndriver = \"postgres\"\n")?
+        let fp2 = config_fingerprint("/sieve.toml")
+        assert fp2 is .Some(_)
+        assert fp1 != fp2
+    }
+}

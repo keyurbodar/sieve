@@ -1,0 +1,150 @@
+namespace sieve.rules
+
+priv fn contains_em_dash(line: str) -> bool {
+    let n: u64 = line.len()
+    if n < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if line.byte(i) == 0xe2u8 && line.byte(i + 1u64) == 0x80u8 && line.byte(i + 2u64) == 0x94u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn lint_text(
+    text: str,
+    rules: sieve.config.LintRulesConfig,
+    blacklisted_handles: [str],
+) -> sieve.model.LintReport fails { RulesError } {
+    let issues: Vec<sieve.model.LintIssue> = []
+    let lines: Vec<str> = text.lines()
+
+    let compiled_matchers: Vec<regex.Matcher> = Vec.with_capacity<regex.Matcher>(rules.banned_regexes.len())
+    for ri in 0u64..rules.banned_regexes.len() {
+        let entry: sieve.config.LintRuleEntry = rules.banned_regexes[ri].clone()
+        let matcher: regex.Matcher = match try regex.Matcher.compile(
+            entry.pattern,
+            regex.CompileOptions { budget: .Runtime },
+        ) {
+            .Ok(m) => m,
+            .Err(refused) => fail RulesError.Regex {
+                pattern: entry.pattern,
+                message: std.text.show<regex.Refused>(refused),
+            },
+        }
+        compiled_matchers.push(move matcher)
+    }
+
+    let blacklist_set: Set<str> = Set.new<str>()
+    if rules.check_blacklist {
+        for bi in 0u64..blacklisted_handles.len() {
+            let h: str = normalize_handle_rules(blacklisted_handles[bi])
+            if !h.is_empty() {
+                let _ = blacklist_set.insert(move h)
+            }
+        }
+    }
+
+    let handle_counts: Map<str, u64> = Map.new<str, u64>()
+
+    for li in 0u64..lines.len() {
+        let line: str = lines[li].clone()
+        let line_no: u64 = li + 1u64
+        let line_lower: str = ascii_lower_rules(line)
+
+        if rules.forbid_em_dash && contains_em_dash(line) {
+            issues.push(sieve.model.LintIssue {
+                severity: "error",
+                rule: "forbid_em_dash",
+                line: line_no,
+                message: "Em dash is forbidden by editorial rules",
+            })
+        }
+
+        for si in 0u64..rules.banned_substrings.len() {
+            let sub: str = rules.banned_substrings[si].clone()
+            if !sub.is_empty() && line_lower.contains(ascii_lower_rules(sub)) {
+                issues.push(sieve.model.LintIssue {
+                    severity: "error",
+                    rule: "banned_substring",
+                    line: line_no,
+                    message: "Banned substring matched: $sub",
+                })
+            }
+        }
+
+        for ri in 0u64..rules.banned_regexes.len() {
+            if regex.is_match(compiled_matchers[ri], line) {
+                let entry: sieve.config.LintRuleEntry = rules.banned_regexes[ri].clone()
+                let sev: str = if entry.severity.is_empty() {
+                    "error"
+                } else {
+                    ascii_lower_rules(entry.severity)
+                }
+                let rname: str = if entry.name.is_empty() {
+                    "banned_regex"
+                } else {
+                    entry.name
+                }
+                let msg: str = if entry.message.is_empty() {
+                    "Banned pattern matched: ${entry.pattern}"
+                } else {
+                    entry.message
+                }
+                issues.push(sieve.model.LintIssue {
+                    severity: sev,
+                    rule: rname,
+                    line: line_no,
+                    message: msg,
+                })
+            }
+        }
+
+        let handles: Vec<str> = extract_handles_from_text(line)
+        for hi in 0u64..handles.len() {
+            let h: str = handles[hi].clone()
+            if rules.check_blacklist && blacklist_set.contains(h) {
+                issues.push(sieve.model.LintIssue {
+                    severity: "error",
+                    rule: "blacklisted_handle",
+                    line: line_no,
+                    message: "Blacklisted handle referenced: @$h",
+                })
+            }
+            if rules.max_handle_repeats > 0u64 {
+                let prev: u64 = handle_counts.lookup(h) ?? 0u64
+                let next_count: u64 = prev + 1u64
+                handle_counts.insert(h.clone(), next_count)
+                if next_count == rules.max_handle_repeats + 1u64 {
+                    issues.push(sieve.model.LintIssue {
+                        severity: "error",
+                        rule: "max_handle_repeats",
+                        line: line_no,
+                        message: "Handle @$h repeated more than ${rules.max_handle_repeats} times",
+                    })
+                }
+            }
+        }
+    }
+
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    for i in 0u64..issues.len() {
+        if issues[i].severity == "error" {
+            errors += 1u64
+        } else {
+            warnings += 1u64
+        }
+    }
+
+    sieve.model.LintReport {
+        ok: errors == 0u64,
+        errors,
+        warnings,
+        issues,
+    }
+}

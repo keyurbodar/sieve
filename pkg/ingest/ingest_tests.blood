@@ -1,0 +1,270 @@
+namespace sieve.ingest
+
+priv fn test_source(name: str, kind: str, target: str, weight: u32) -> sieve.config.SourceConfig {
+    sieve.config.SourceConfig {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        cron: "*/30 * * * *",
+        tags: ["alpha", "news"],
+        weight,
+        limit: 25u64,
+        headers: [],
+        on_ingest: .None,
+        enabled: true,
+    }
+}
+
+test "parse_rss_or_atom parses RSS 2.0 with CDATA, entities, and pubDate" {
+    let xml_body: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example Engineering Blog</title>
+    <item>
+      <title>Launch &amp; Benchmarks</title>
+      <link>https://example.org/posts/launch</link>
+      <guid>post-001</guid>
+      <description><![CDATA[Fast <b>streaming</b> engine shipped today.]]></description>
+      <pubDate>Mon, 25 Dec 2026 06:00:00 +0000</pubDate>
+      <author>@BuilderOne</author>
+    </item>
+    <item>
+      <title>Release Notes</title>
+      <link>https://example.org/posts/notes</link>
+      <description>Bug fixes &lt;v2&gt;.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+    let src = test_source("blog_rss", "rss", "https://example.org/rss.xml", 1u32)
+    let now_ns: i64 = 1_798_178_400_000_000_000i64
+    let items: Vec<sieve.model.Item> = parse_rss_or_atom(xml_body, src, now_ns)?
+    assert items.len() == 2u64
+
+    let first = items.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing item 0" }
+    assert first.id == "post-001"
+    assert first.title == "Launch & Benchmarks"
+    assert first.url == "https://example.org/posts/launch"
+    assert first.text == "Fast <b>streaming</b> engine shipped today."
+    assert first.author_handle == "builderone"
+    assert first.created_at_epoch == 1_798_178_400i64
+    assert first.source_name == "blog_rss"
+
+    let second = items.get_cloned(1u64) ?? fail IngestError.Parse { source: "test", message: "missing item 1" }
+    assert second.id == "https://example.org/posts/notes"
+    assert second.text == "Bug fixes <v2>."
+}
+
+test "parse_rss_or_atom parses SEC EDGAR style Atom feed" {
+    let atom_body: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Latest Filings</title>
+  <entry>
+    <id>urn:tag:filings:0001-26-000042</id>
+    <title>8-K - ACME CORP (0000000001)</title>
+    <link rel="alternate" type="text/html" href="https://example.gov/Archives/edgar/data/1/filing.htm"/>
+    <summary type="html">Current report &amp; material event disclosure.</summary>
+    <updated>2026-12-25T06:30:00Z</updated>
+    <author><name>ACME Filing Desk</name></author>
+  </entry>
+</feed>
+"""
+
+    let src = test_source("edgar_atom", "rss", "https://example.gov/atom", 2u32)
+    let now_ns: i64 = 1_798_180_200_000_000_000i64
+    let items: Vec<sieve.model.Item> = parse_rss_or_atom(atom_body, src, now_ns)?
+    assert items.len() == 1u64
+
+    let entry = items.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing entry" }
+    assert entry.id == "urn:tag:filings:0001-26-000042"
+    assert entry.title == "8-K - ACME CORP (0000000001)"
+    assert entry.url == "https://example.gov/Archives/edgar/data/1/filing.htm"
+    assert entry.text == "Current report & material event disclosure."
+    assert entry.author_name == "ACME Filing Desk"
+    assert entry.created_at_epoch == 1_798_180_200i64
+}
+
+test "parse_entity_csv detects flexible headers and normalizes handles" {
+    let csv_body: str = """
+X_Handle,Project,Partner_Status,Ecosystem,Category,Followers,VIP,Notes
+@AliceProto,Alice Protocol,Active,"defi, infra",Protocol,45200,yes,"Core liquidity partner"
+https://x.com/BobLabs/,Bob Labs,Prospect,tooling,Infra,12000,false,Watchlist
+,Empty Row,None,other,Unknown,0,no,Skipped
+"""
+
+    let defaults: Vec<str> = ["ecosystem_a"]
+    let entities: Vec<sieve.model.Entity> = parse_entity_csv(csv_body, defaults.view_of(), 999i64)?
+    assert entities.len() == 2u64
+
+    let e0 = entities.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing entity 0" }
+    assert e0.handle == "aliceproto"
+    assert e0.name == "Alice Protocol"
+    assert e0.partner_status == "active"
+    assert e0.entity_type == "protocol"
+    assert e0.followers == 45200u64
+    assert e0.is_vip == true
+    assert e0.notes == "Core liquidity partner"
+    assert e0.tags.len() == 3u64
+    assert e0.tags.contains("ecosystem_a")
+    assert e0.tags.contains("defi")
+    assert e0.tags.contains("infra")
+
+    let e1 = entities.get_cloned(1u64) ?? fail IngestError.Parse { source: "test", message: "missing entity 1" }
+    assert e1.handle == "boblabs"
+    assert e1.partner_status == "prospect"
+    assert e1.is_vip == false
+}
+
+test "parse_leech_feed_json builds items, metric snapshots, weighted edges, and entities" {
+    let body: str = r#"{
+  "item_ids": ["100", "200", "300"],
+  "posts": [
+    {
+      "id": "100",
+      "author_handle": "@FounderA",
+      "author_name": "Founder A",
+      "text": "Shipping v2 with @PartnerB",
+      "created_at_epoch": 1700000100,
+      "quoted_id": null,
+      "retweeted_id": null,
+      "in_reply_to_id": null,
+      "metrics": { "likes": 120, "retweets": 30, "replies": 10, "quotes": 5, "views": 50000 },
+      "mentions": ["@PartnerB"]
+    },
+    {
+      "id": "200",
+      "author_handle": "AnalystC",
+      "author_name": "Analyst C",
+      "text": "Huge milestone here",
+      "created_at_epoch": 1700000200,
+      "quoted_id": "100",
+      "retweeted_id": null,
+      "in_reply_to_id": null,
+      "metrics": { "likes": 40, "retweets": 4, "replies": 2, "quotes": 1, "views": 8000 },
+      "mentions": []
+    },
+    {
+      "id": "300",
+      "author_handle": "AmplifierD",
+      "author_name": "Amplifier D",
+      "text": "RT",
+      "created_at_epoch": 1700000300,
+      "quoted_id": null,
+      "retweeted_id": "100",
+      "in_reply_to_id": null,
+      "metrics": { "likes": 0, "retweets": 30, "replies": 0, "quotes": 0, "views": null },
+      "mentions": []
+    }
+  ],
+  "users": [
+    {
+      "id": "u1",
+      "handle": "@FounderA",
+      "name": "Founder A",
+      "bio": "Building fast systems",
+      "followers_count": 25000
+    }
+  ]
+}"#
+
+    let src = test_source("vip_list", "x_list", "123456789", 2u32)
+    let (items, snaps, edges, entities) = parse_leech_feed_json(body, src, 555_000i64)?
+
+    assert items.len() == 3u64
+    assert snaps.len() == 3u64
+    assert entities.len() == 1u64
+    assert edges.len() == 3u64
+
+    let e_mention = edges.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing mention edge" }
+    assert e_mention.src_handle == "foundera"
+    assert e_mention.dst_handle == "partnerb"
+    assert e_mention.kind == "mention"
+    assert e_mention.weight == 2u32
+
+    let e_quote = edges.get_cloned(1u64) ?? fail IngestError.Parse { source: "test", message: "missing quote edge" }
+    assert e_quote.src_handle == "analystc"
+    assert e_quote.dst_handle == "foundera"
+    assert e_quote.kind == "quote"
+    assert e_quote.weight == 6u32
+
+    let e_rt = edges.get_cloned(2u64) ?? fail IngestError.Parse { source: "test", message: "missing rt edge" }
+    assert e_rt.src_handle == "amplifierd"
+    assert e_rt.dst_handle == "foundera"
+    assert e_rt.kind == "rt"
+    assert e_rt.weight == 4u32
+
+    let u0 = entities.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing user entity" }
+    assert u0.handle == "foundera"
+    assert u0.followers == 25000u64
+    assert u0.notes == "Building fast systems"
+}
+
+test "sync_source ingests RSS via HTTP stub and records source run" {
+    let rss_xml: str = """
+<?xml version="1.0"?><rss version="2.0"><channel><item><title>Hello</title><link>https://stub.test/1</link><guid>g1</guid><description>World</description></item></channel></rss>
+"""
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/feed.xml", 200, rss_xml)
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+        let src = test_source("stub_rss", "rss", "https://stub.test/feed.xml", 1u32)
+        let outcome: IngestOutcome = sync_source(mut store, cfg, src)?
+        assert outcome.source_name == "stub_rss"
+        assert outcome.items_fetched == 1u64
+        assert outcome.items_added == 1u64
+        let runs: Vec<sieve.model.SourceRun> = sieve.store.latest_source_runs(mut store)?
+        assert runs.len() == 1u64
+        let run0 = runs.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing run" }
+        assert run0.ok == true
+        assert run0.items_added == 1u64
+    }
+}
+
+test "sync_source records failed source run on unsupported kind" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+        let src = test_source("bad_src", "unknown_kind", "target", 1u32)
+        let failed: bool = try {
+            let _ = sync_source(mut store, cfg, src)?
+            false
+        } catch {
+            IngestError.UnsupportedKind { .. } => true,
+            _ => false,
+        }
+        assert failed
+        let runs: Vec<sieve.model.SourceRun> = sieve.store.latest_source_runs(mut store)?
+        assert runs.len() == 1u64
+        let run0 = runs.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing run" }
+        assert run0.ok == false
+        assert run0.source_name == "bad_src"
+    }
+}
+
+test "parse_entity_csv handles multi-column partner and blacklist matrix" {
+    let csv_text: str = """
+,Freq,Active partners,Expired Partner ,Blacklist
+eco_a,MEDIUM,https://x.com/proj_a,https://x.com/proj_b,https://x.com/proj_c
+,MEDIUM,https://x.com/proj_d,,
+"""
+    let ents: Vec<sieve.model.Entity> = parse_entity_csv(csv_text, ["partners"], 100i64)?
+    assert ents.len() == 4u64
+    let e0 = ents.get_cloned(0u64) ?? fail IngestError.Parse { source: "test", message: "missing e0" }
+    assert e0.handle == "proj_a"
+    assert e0.partner_status == "active"
+    let e1 = ents.get_cloned(1u64) ?? fail IngestError.Parse { source: "test", message: "missing e1" }
+    assert e1.handle == "proj_b"
+    assert e1.partner_status == "expired"
+    let e2 = ents.get_cloned(2u64) ?? fail IngestError.Parse { source: "test", message: "missing e2" }
+    assert e2.handle == "proj_c"
+    assert e2.partner_status == "blacklisted"
+    let e3 = ents.get_cloned(3u64) ?? fail IngestError.Parse { source: "test", message: "missing e3" }
+    assert e3.handle == "proj_d"
+    assert e3.partner_status == "active"
+    assert e3.tags.len() == 2u64
+}

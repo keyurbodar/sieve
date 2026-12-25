@@ -1,0 +1,354 @@
+namespace sieve.ingest
+
+// Generic, config-driven ingestion pipeline for Sieve.
+// Supports X (via configured leech binary), RSS 2.0 / Atom feeds, CSV / Google Sheets, and local Git repositories.
+
+@derive(Eq, Show)
+pub enum IngestError {
+    Process { message: str },
+    Http { url: str, message: str },
+    Parse { source: str, message: str },
+    Store { message: str },
+    UnsupportedKind { kind: str },
+}
+
+@derive(Eq, Show)
+pub struct IngestOutcome {
+    pub source_name: str
+    pub items_fetched: u64
+    pub items_added: u64
+    pub edges_added: u64
+    pub entities_updated: u64
+    pub fetched_items: Vec<sieve.model.Item>
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn normalize_handle(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let lower: str = ascii_lower(trimmed)
+    let work: str = lower
+    if work.starts_with("https://x.com/") {
+        work = work[14u64..work.len()].clone()
+    } else if work.starts_with("http://x.com/") {
+        work = work[13u64..work.len()].clone()
+    } else if work.starts_with("https://twitter.com/") {
+        work = work[20u64..work.len()].clone()
+    } else if work.starts_with("http://twitter.com/") {
+        work = work[19u64..work.len()].clone()
+    }
+    while work.starts_with("@") {
+        work = work[1u64..work.len()].clone()
+    }
+    // Strip any trailing slash or query string if a profile URL was provided.
+    let slash = try { work.find("/")? } catch { std.NotFound { .. } => work.len() }
+    if slash < work.len() {
+        work = work[0u64..slash].clone()
+    }
+    let qmark = try { work.find("?")? } catch { std.NotFound { .. } => work.len() }
+    if qmark < work.len() {
+        work = work[0u64..qmark].clone()
+    }
+    work.trim()
+}
+
+priv fn clone_tags(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(tags.len)
+    for i in 0u64..tags.len {
+        out.push(tags[i].clone())
+    }
+    out
+}
+
+priv fn format_store_error(e: sieve.store.StoreError) -> str {
+    match e {
+        sieve.store.StoreError.Open { path, message } => "open($path): $message",
+        sieve.store.StoreError.Query { op, message } => "query($op): $message",
+    }
+}
+
+priv fn format_ingest_error(e: IngestError) -> str {
+    match e {
+        IngestError.Process { message } => "process: $message",
+        IngestError.Http { url, message } => "http($url): $message",
+        IngestError.Parse { source, message } => "parse($source): $message",
+        IngestError.Store { message } => "store: $message",
+        IngestError.UnsupportedKind { kind } => "unsupported source kind: $kind",
+    }
+}
+
+priv fn fetch_http_text(
+    url: str,
+    headers: [sieve.config.HeaderPair],
+) -> str needs { http.Client } fails { IngestError } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+    for i in 0u64..headers.len {
+        let h: sieve.config.HeaderPair = headers[i].clone()
+        req = try {
+            req.with_header(h.name, h.value)?
+        } catch {
+            err => fail IngestError.Http {
+                url: url.clone(),
+                message: "invalid request header ${h.name}: $err",
+            },
+        }
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?.filter_status_ok()?
+    } catch {
+        err => fail IngestError.Http {
+            url: url.clone(),
+            message: "HTTP request failed: $err",
+        },
+    }
+    try {
+        resp.text()?
+    } catch {
+        err => fail IngestError.Http {
+            url: url.clone(),
+            message: "HTTP response body error: $err",
+        },
+    }
+}
+
+priv fn run_leech_command(
+    bin: str,
+    args: [str],
+) -> str needs { std.sys.Process } fails { IngestError } {
+    let cmd: std.sys.Command = std.sys.command(bin)
+    for i in 0u64..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, 120_000_000_000u64)
+    let out: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail IngestError.Process {
+            message: "failed to spawn $bin",
+        },
+        std.sys.Nonzero { output } => fail IngestError.Process {
+            message: "$bin exited nonzero (${output.status}): ${output.stderr.trim()}",
+        },
+    }
+    out.stdout
+}
+
+priv fn sync_source_inner(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    src: sieve.config.SourceConfig,
+    now_ns: i64,
+) -> IngestOutcome needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { IngestError } {
+    let limit: u64 = if src.limit == 0u64 { 50u64 } else { src.limit }
+    let limit_str: str = "$limit"
+    if src.kind == "x_list" || src.kind == "x_search" || src.kind == "x_user" || src.kind == "x_articles" {
+        let bin: str = sieve.config.expand_tilde(cfg.leech.bin)
+        let args: Vec<str> = []
+        if src.kind == "x_list" {
+            args.push("list")
+            args.push(src.target.clone())
+            args.push("-n")
+            args.push(limit_str)
+            args.push("--format")
+            args.push("json")
+        } else if src.kind == "x_search" {
+            args.push("search")
+            args.push(src.target.clone())
+            args.push("-n")
+            args.push(limit_str)
+            args.push("--format")
+            args.push("json")
+        } else if src.kind == "x_user" {
+            args.push("posts")
+            args.push(src.target.clone())
+            args.push("-n")
+            args.push(limit_str)
+            args.push("--format")
+            args.push("json")
+        } else {
+            args.push("posts")
+            args.push(src.target.clone())
+            args.push("--articles")
+            args.push("-n")
+            args.push(limit_str)
+            args.push("--format")
+            args.push("json")
+        }
+        let json_body: str = run_leech_command(bin, args.view_of())?
+        let (items, snaps, edges, entities) = parse_leech_feed_json(json_body, src, now_ns)?
+        let items_fetched: u64 = items.len()
+        let edges_count: u64 = edges.len()
+        let entities_count: u64 = entities.len()
+        let items_added: u64 = try {
+            let added: u64 = sieve.store.upsert_items_batch(mut store, items.view_of())?
+            sieve.store.insert_snapshots_batch(mut store, snaps.view_of())?
+            sieve.store.upsert_edges_batch(mut store, edges.view_of())?
+            sieve.store.upsert_passive_entities_batch(mut store, entities.view_of())?
+            added
+        } catch {
+            e => fail IngestError.Store { message: format_store_error(e) },
+        }
+        return IngestOutcome {
+            source_name: src.name.clone(),
+            items_fetched,
+            items_added,
+            edges_added: edges_count,
+            entities_updated: entities_count,
+            fetched_items: items,
+        }
+    }
+    if src.kind == "rss" {
+        let xml_body: str = fetch_http_text(src.target, src.headers.view_of())?
+        let items: Vec<sieve.model.Item> = parse_rss_or_atom(xml_body, src, now_ns)?
+        let items_fetched: u64 = items.len()
+        let items_added: u64 = try {
+            sieve.store.upsert_items_batch(mut store, items.view_of())?
+        } catch {
+            e => fail IngestError.Store { message: format_store_error(e) },
+        }
+        return IngestOutcome {
+            source_name: src.name.clone(),
+            items_fetched,
+            items_added,
+            edges_added: 0u64,
+            entities_updated: 0u64,
+            fetched_items: items,
+        }
+    }
+    if src.kind == "csv_sheet" {
+        let csv_body: str = if src.target.starts_with("http://") || src.target.starts_with("https://") {
+            fetch_http_text(src.target, src.headers.view_of())?
+        } else {
+            let resolved: str = sieve.config.expand_tilde(src.target)
+            try {
+                std.sys.Fs.read_text(resolved)?
+            } catch {
+                std.sys.IoError { .. } => fail IngestError.Parse {
+                    source: src.name.clone(),
+                    message: "failed to read CSV file: $resolved",
+                },
+                std.Malformed { .. } => fail IngestError.Parse {
+                    source: src.name.clone(),
+                    message: "CSV file is not valid UTF-8: $resolved",
+                },
+            }
+        }
+        let entities: Vec<sieve.model.Entity> = parse_entity_csv(csv_body, src.tags.view_of(), now_ns)?
+        let entities_count: u64 = entities.len()
+        try {
+            sieve.store.upsert_entities_batch(mut store, entities.view_of())?
+        } catch {
+            e => fail IngestError.Store { message: format_store_error(e) },
+        }
+        return IngestOutcome {
+            source_name: src.name.clone(),
+            items_fetched: 0u64,
+            items_added: 0u64,
+            edges_added: 0u64,
+            entities_updated: entities_count,
+            fetched_items: [],
+        }
+    }
+    if src.kind == "git_repo" {
+        let items: Vec<sieve.model.Item> = ingest_git_repo(src, now_ns)?
+        let items_fetched: u64 = items.len()
+        let items_added: u64 = try {
+            sieve.store.upsert_items_batch(mut store, items.view_of())?
+        } catch {
+            e => fail IngestError.Store { message: format_store_error(e) },
+        }
+        return IngestOutcome {
+            source_name: src.name.clone(),
+            items_fetched,
+            items_added,
+            edges_added: 0u64,
+            entities_updated: 0u64,
+            fetched_items: items,
+        }
+    }
+    fail IngestError.UnsupportedKind { kind: src.kind.clone() }
+}
+
+pub fn sync_source(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    src: sieve.config.SourceConfig,
+) -> IngestOutcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { IngestError } {
+    let started_ns: i64 = std.sys.Clock.wall().ns
+    let result: IngestOutcome = try {
+        sync_source_inner(mut store, cfg, src, started_ns)?
+    } catch {
+        e => {
+            let finished_ns: i64 = std.sys.Clock.wall().ns
+            let failed_run = sieve.model.SourceRun {
+                source_name: src.name.clone(),
+                started_at_ns: started_ns,
+                finished_at_ns: finished_ns,
+                ok: false,
+                items_added: 0u64,
+                error_message: format_ingest_error(e),
+            }
+            let _ = try {
+                sieve.store.record_source_run(mut store, failed_run)?
+            } catch {
+                _ => (),
+            }
+            fail e
+        },
+    }
+    let finished_ns: i64 = std.sys.Clock.wall().ns
+    let ok_run = sieve.model.SourceRun {
+        source_name: src.name.clone(),
+        started_at_ns: started_ns,
+        finished_at_ns: finished_ns,
+        ok: true,
+        items_added: result.items_added,
+        error_message: "",
+    }
+    try {
+        sieve.store.record_source_run(mut store, ok_run)?
+    } catch {
+        e => fail IngestError.Store { message: format_store_error(e) },
+    }
+    result
+}
+
+pub fn sync_all(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+) -> Vec<IngestOutcome> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let outcomes: Vec<IngestOutcome> = []
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources.get_cloned(i) is .Some(src) {
+            if !src.enabled {
+                continue
+            }
+            let outcome: IngestOutcome = try {
+                sync_source(mut store, cfg, src)?
+            } catch {
+                _ => IngestOutcome {
+                    source_name: src.name.clone(),
+                    items_fetched: 0u64,
+                    items_added: 0u64,
+                    edges_added: 0u64,
+                    entities_updated: 0u64,
+                    fetched_items: [],
+                },
+            }
+            outcomes.push(move outcome)
+        }
+    }
+    outcomes
+}

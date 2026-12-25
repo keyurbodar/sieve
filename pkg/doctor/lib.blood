@@ -1,0 +1,410 @@
+namespace sieve.doctor
+
+// Built-in system completeness and health auditor for Sieve.
+
+priv fn is_x_kind(kind: str) -> bool {
+    kind == "x_list" || kind == "x_search" || kind == "x_user" || kind == "x_articles"
+}
+
+priv fn has_enabled_x_source(cfg: sieve.config.SieveConfig) -> bool {
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources.get_view(i) is .Some(src) {
+            if src.enabled && is_x_kind(src.kind) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn format_store_error(e: sieve.store.StoreError) -> str {
+    match e {
+        sieve.store.StoreError.Open { path, message } => "open($path): $message",
+        sieve.store.StoreError.Query { op, message } => "query($op): $message",
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn leech_version_ok(bin: str) -> bool needs { std.sys.Process } {
+    if bin.is_empty() {
+        return false
+    }
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn check_config_uniqueness(cfg: sieve.config.SieveConfig) -> sieve.model.DoctorCheck {
+    let issues: Vec<str> = []
+    let seen_pages: Set<str> = Set.new<str>()
+    for i in 0u64..cfg.pages.len() {
+        if cfg.pages.get_view(i) is .Some(p) {
+            if !seen_pages.insert(p.name.clone()) {
+                issues.push("duplicate page '${p.name}'")
+            }
+        }
+    }
+    let seen_sources: Set<str> = Set.new<str>()
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources.get_view(i) is .Some(s) {
+            if !seen_sources.insert(s.name.clone()) {
+                issues.push("duplicate source '${s.name}'")
+            }
+            if !s.cron.trim().is_empty() {
+                let valid_cron: bool = try {
+                    let _ = schedule.CronSchedule.parse(s.cron)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !valid_cron {
+                    issues.push("invalid cron '${s.cron}' on source '${s.name}'")
+                }
+            }
+        }
+    }
+    if issues.is_empty() {
+        sieve.model.DoctorCheck {
+            name: "config_uniqueness",
+            status: "ok",
+            detail: "${cfg.pages.len()} pages, ${cfg.sources.len()} sources valid",
+        }
+    } else {
+        sieve.model.DoctorCheck {
+            name: "config_uniqueness",
+            status: "fail",
+            detail: std.text.join(issues, "; "),
+        }
+    }
+}
+
+priv fn check_external_files(cfg: sieve.config.SieveConfig) -> sieve.model.DoctorCheck needs { std.sys.Env, std.sys.Fs } {
+    let missing: Vec<str> = []
+    let checked: u64 = 0u64
+
+    if cfg.lint_rules_file is .Some(raw_path) {
+        if !raw_path.trim().is_empty() {
+            checked += 1u64
+            let resolved: str = sieve.config.expand_tilde(raw_path)
+            if !path_exists(resolved) {
+                missing.push("lint_rules_file=$resolved")
+            }
+        }
+    }
+    for i in 0u64..cfg.pages.len() {
+        if cfg.pages.get_view(i) is .Some(p) {
+            if p.rules_file is .Some(rf) {
+                if !rf.trim().is_empty() {
+                    checked += 1u64
+                    let resolved: str = sieve.config.expand_tilde(rf.clone())
+                    if !path_exists(resolved) {
+                        missing.push("page(${p.name}).rules_file=$resolved")
+                    }
+                }
+            }
+            if p.template_dir is .Some(td) {
+                if !td.trim().is_empty() {
+                    checked += 1u64
+                    let resolved: str = sieve.config.expand_tilde(td.clone())
+                    if !path_exists(resolved) {
+                        missing.push("page(${p.name}).template_dir=$resolved")
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources.get_view(i) is .Some(s) {
+            if s.on_ingest is .Some(script) {
+                if !script.trim().is_empty() {
+                    checked += 1u64
+                    let resolved: str = sieve.config.expand_tilde(script.clone())
+                    if !path_exists(resolved) {
+                        missing.push("source(${s.name}).on_ingest=$resolved")
+                    }
+                }
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        sieve.model.DoctorCheck {
+            name: "external_files",
+            status: "ok",
+            detail: "$checked configured paths verified",
+        }
+    } else {
+        sieve.model.DoctorCheck {
+            name: "external_files",
+            status: "fail",
+            detail: "missing: ${std.text.join(missing, "; ")}",
+        }
+    }
+}
+
+priv fn check_source_freshness(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    now_ns: i64,
+) -> sieve.model.DoctorCheck needs { std.sys.Fs } {
+    let runs: Vec<sieve.model.SourceRun> = try {
+        sieve.store.latest_source_runs(mut store)?
+    } catch {
+        e => return sieve.model.DoctorCheck {
+            name: "source_freshness",
+            status: "fail",
+            detail: "failed to read source_runs: ${format_store_error(e)}",
+        },
+    }
+
+    let by_source: Map<str, sieve.model.SourceRun> = Map.new<str, sieve.model.SourceRun>()
+    for i in 0u64..runs.len() {
+        if runs.get_cloned(i) is .Some(r) {
+            let key: str = r.source_name.clone()
+            by_source.insert(key, move r)
+        }
+    }
+
+    let enabled_count: u64 = 0u64
+    let has_fail: bool = false
+    let notes: Vec<str> = []
+
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources.get_view(i) is .Some(src) {
+            if !src.enabled {
+                continue
+            }
+            enabled_count += 1u64
+            match by_source.lookup(src.name) {
+                .None => notes.push("${src.name}: never run"),
+                .Some(run) => {
+                    if !run.ok {
+                        has_fail = true
+                        notes.push("${src.name}: last run failed (${run.error_message})")
+                    } else {
+                        if run.items_added == 0u64 && src.kind != "csv_sheet" {
+                            notes.push("${src.name}: 0 items added on last run")
+                        }
+                        if !src.cron.trim().is_empty() {
+                            let parsed: Option<schedule.CronSchedule> = try {
+                                .Some(schedule.CronSchedule.parse(src.cron)?)
+                            } catch {
+                                _ => .None,
+                            }
+                            if parsed is .Some(cron) {
+                                if cron.next_after_utc(run.finished_at_ns) is .Some(next_due_ns) {
+                                    if now_ns > next_due_ns {
+                                        notes.push("${src.name}: overdue past cron '${src.cron}'")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    if enabled_count == 0u64 {
+        return sieve.model.DoctorCheck {
+            name: "source_freshness",
+            status: "ok",
+            detail: "no enabled sources configured",
+        }
+    }
+    if notes.is_empty() {
+        sieve.model.DoctorCheck {
+            name: "source_freshness",
+            status: "ok",
+            detail: "$enabled_count enabled sources healthy and fresh",
+        }
+    } else if has_fail {
+        sieve.model.DoctorCheck {
+            name: "source_freshness",
+            status: "fail",
+            detail: std.text.join(notes, "; "),
+        }
+    } else {
+        sieve.model.DoctorCheck {
+            name: "source_freshness",
+            status: "warn",
+            detail: std.text.join(notes, "; "),
+        }
+    }
+}
+
+priv fn check_leech_binary(cfg: sieve.config.SieveConfig) -> sieve.model.DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_bin: str = cfg.leech.bin.trim()
+    let bin: str = sieve.config.expand_tilde(raw_bin)
+    let x_needed: bool = has_enabled_x_source(cfg)
+
+    let found: bool = !bin.is_empty() && (
+        path_exists(bin)
+        || (std.sys.which(bin, std.sys.WhichMode.BinaryOnly) is .Some(_))
+        || leech_version_ok(bin)
+    )
+
+    if found {
+        sieve.model.DoctorCheck {
+            name: "leech_binary",
+            status: "ok",
+            detail: "reachable: $bin",
+        }
+    } else if x_needed {
+        sieve.model.DoctorCheck {
+            name: "leech_binary",
+            status: "fail",
+            detail: "not found or unreachable: $bin (required by enabled X sources)",
+        }
+    } else {
+        sieve.model.DoctorCheck {
+            name: "leech_binary",
+            status: "warn",
+            detail: "not found: $bin (no X sources enabled)",
+        }
+    }
+}
+
+priv fn check_cookies_file(cfg: sieve.config.SieveConfig) -> sieve.model.DoctorCheck needs { std.sys.Env, std.sys.Fs } {
+    if !has_enabled_x_source(cfg) {
+        return sieve.model.DoctorCheck {
+            name: "cookies_file",
+            status: "ok",
+            detail: "no enabled X sources configured",
+        }
+    }
+    let resolved: str = sieve.config.expand_tilde(cfg.leech.cookies_path.trim())
+    if !resolved.is_empty() && path_exists(resolved) {
+        sieve.model.DoctorCheck {
+            name: "cookies_file",
+            status: "ok",
+            detail: "exists: $resolved",
+        }
+    } else {
+        sieve.model.DoctorCheck {
+            name: "cookies_file",
+            status: "fail",
+            detail: "missing cookies file for X sources: $resolved",
+        }
+    }
+}
+
+pub fn run_doctor(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    now_ns: i64,
+) -> sieve.model.DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let checks: Vec<sieve.model.DoctorCheck> = []
+
+    // 1. db_counts
+    let items_count: u64 = 0u64
+    let entities_count: u64 = 0u64
+    let edges_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let db_ok: bool = true
+    let db_check: sieve.model.DoctorCheck = try {
+        let (ic, ec, edc, cc) = sieve.store.counts(mut store)?
+        items_count = ic
+        entities_count = ec
+        edges_count = edc
+        content_count = cc
+        sieve.model.DoctorCheck {
+            name: "db_counts",
+            status: "ok",
+            detail: "items=$ic entities=$ec edges=$edc content=$cc",
+        }
+    } catch {
+        e => {
+            db_ok = false
+            sieve.model.DoctorCheck {
+                name: "db_counts",
+                status: "fail",
+                detail: "database unreadable: ${format_store_error(e)}",
+            }
+        },
+    }
+    checks.push(move db_check)
+
+    // 2. fts_parity
+    let fts_check: sieve.model.DoctorCheck = if !db_ok {
+        sieve.model.DoctorCheck {
+            name: "fts_parity",
+            status: "fail",
+            detail: "skipped because db_counts failed",
+        }
+    } else {
+        try {
+            let fts_n: u64 = sieve.store.fts_count(mut store)?
+            if fts_n == items_count {
+                sieve.model.DoctorCheck {
+                    name: "fts_parity",
+                    status: "ok",
+                    detail: "items_fts ($fts_n) matches items ($items_count)",
+                }
+            } else {
+                sieve.model.DoctorCheck {
+                    name: "fts_parity",
+                    status: "fail",
+                    detail: "items_fts ($fts_n) != items ($items_count)",
+                }
+            }
+        } catch {
+            e => sieve.model.DoctorCheck {
+                name: "fts_parity",
+                status: "fail",
+                detail: "fts query failed: ${format_store_error(e)}",
+            },
+        }
+    }
+    checks.push(move fts_check)
+
+    // 3. config_uniqueness
+    checks.push(check_config_uniqueness(cfg))
+
+    // 4. external_files
+    checks.push(check_external_files(cfg))
+
+    // 5. source_freshness
+    checks.push(check_source_freshness(mut store, cfg, now_ns))
+
+    // 6. leech_binary
+    checks.push(check_leech_binary(cfg))
+
+    // 7. cookies_file
+    checks.push(check_cookies_file(cfg))
+
+    let all_ok: bool = true
+    for i in 0u64..checks.len() {
+        if checks.get_view(i) is .Some(c) {
+            if c.status == "fail" {
+                all_ok = false
+            }
+        }
+    }
+
+    sieve.model.DoctorReport {
+        ok: all_ok,
+        items_count,
+        entities_count,
+        edges_count,
+        content_count,
+        checks,
+    }
+}

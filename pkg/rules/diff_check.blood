@@ -1,0 +1,68 @@
+namespace sieve.rules
+
+@derive(Eq, Show, std.Json)
+pub struct TierDiffReport {
+    pub old_count: u64
+    pub new_count: u64
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub unified_diff: str
+}
+
+pub fn diff_texts(old_text: str, new_text: str, old_name: str, new_name: str) -> str {
+    let bytes: std.bytes.Bytes = diff.format_unified(old_text, new_text, old_name, new_name, 3u64)
+    bytes.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn extract_tier_entries(text: str) -> Set<str> {
+    let handles: Vec<str> = extract_handles_from_text(text)
+    let entries: Set<str> = Set.new<str>()
+    if !handles.is_empty() {
+        for i in 0u64..handles.len() {
+            let _ = entries.insert(handles[i].clone())
+        }
+        return entries
+    }
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if !trimmed.is_empty() {
+            let _ = entries.insert(ascii_lower_rules(trimmed))
+        }
+    }
+    entries
+}
+
+pub fn diff_tierlist(old_text: str, new_text: str) -> TierDiffReport {
+    let old_set: Set<str> = extract_tier_entries(old_text)
+    let new_set: Set<str> = extract_tier_entries(new_text)
+
+    let added: Vec<str> = []
+    let new_items: [str] = new_set.items_view()
+    for i in 0u64..new_items.len() {
+        let item: str = new_items[i].clone()
+        if !old_set.contains(item) {
+            added.push(move item)
+        }
+    }
+    added.sort_by { a, b => cmp_str_asc_rules(a, b) }
+
+    let removed: Vec<str> = []
+    let old_items: [str] = old_set.items_view()
+    for i in 0u64..old_items.len() {
+        let item: str = old_items[i].clone()
+        if !new_set.contains(item) {
+            removed.push(move item)
+        }
+    }
+    removed.sort_by { a, b => cmp_str_asc_rules(a, b) }
+
+    let unified_diff: str = diff_texts(old_text, new_text, "previous", "current")
+    TierDiffReport {
+        old_count: old_set.len(),
+        new_count: new_set.len(),
+        added,
+        removed,
+        unified_diff,
+    }
+}

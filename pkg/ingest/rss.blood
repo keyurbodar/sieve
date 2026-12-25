@@ -1,0 +1,346 @@
+namespace sieve.ingest
+
+// Pure streaming RSS 2.0 and Atom feed parser using pkg/xml.
+
+priv fn parse_month_abbr(tok: str) -> Option<u8> {
+    let low: str = ascii_lower(tok)
+    if low == "jan" { return .Some(1u8) }
+    if low == "feb" { return .Some(2u8) }
+    if low == "mar" { return .Some(3u8) }
+    if low == "apr" { return .Some(4u8) }
+    if low == "may" { return .Some(5u8) }
+    if low == "jun" { return .Some(6u8) }
+    if low == "jul" { return .Some(7u8) }
+    if low == "aug" { return .Some(8u8) }
+    if low == "sep" { return .Some(9u8) }
+    if low == "oct" { return .Some(10u8) }
+    if low == "nov" { return .Some(11u8) }
+    if low == "dec" { return .Some(12u8) }
+    .None
+}
+
+// Parses RFC 2822 dates such as "Mon, 25 Dec 2026 06:00:00 +0000" or "25 Dec 2026 06:00:00 GMT".
+priv fn parse_rfc2822_epoch(raw: str) -> Option<i64> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let after_comma: str = try {
+        let idx: u64 = trimmed.find(",")?
+        trimmed[idx + 1u64..trimmed.len()].trim()
+    } catch {
+        std.NotFound { .. } => trimmed,
+    }
+    let parts: Vec<str> = after_comma.split(" ")
+    let toks: Vec<str> = []
+    for i in 0u64..parts.len() {
+        if parts.get_cloned(i) is .Some(p) {
+            let t: str = p.trim()
+            if !t.is_empty() {
+                toks.push(t)
+            }
+        }
+    }
+    if toks.len() < 4u64 {
+        return .None
+    }
+    let day_str: str = toks.get_cloned(0u64) ?? return .None
+    let mon_str: str = toks.get_cloned(1u64) ?? return .None
+    let year_str: str = toks.get_cloned(2u64) ?? return .None
+    let time_str: str = toks.get_cloned(3u64) ?? return .None
+
+    let day_u: u64 = try { std.num.parse_u64(day_str)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let month_u: u8 = parse_month_abbr(mon_str) ?? return .None
+    let year_u: u64 = try { std.num.parse_u64(year_str)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if day_u < 1u64 || day_u > 31u64 || year_u < 1970u64 || year_u > 9999u64 {
+        return .None
+    }
+    let hms: Vec<str> = time_str.split(":")
+    if hms.len() < 2u64 {
+        return .None
+    }
+    let hh: u64 = try { std.num.parse_u64(hms.get_cloned(0u64) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let mm: u64 = try { std.num.parse_u64(hms.get_cloned(1u64) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let ss: u64 = if hms.len() >= 3u64 {
+        try { std.num.parse_u64(hms.get_cloned(2u64) ?? "0")? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    } else {
+        0u64
+    }
+    if hh > 23u64 || mm > 59u64 || ss > 60u64 {
+        return .None
+    }
+    let .Some(valid_month) = std.time.Month.check(month_u) else { return .None }
+    let .Some(valid_day) = std.time.Day.check(day_u.to_u8()) else { return .None }
+    let date = std.time.Date {
+        year: year_u.to_i32(),
+        month: valid_month,
+        day: valid_day,
+    }
+    let days: i64 = std.time.days_from_civil(date)
+    let base_secs: i64 = days * 86_400i64 + hh.to_i64() * 3_600i64 + mm.to_i64() * 60i64 + ss.to_i64()
+    // Optional numeric timezone offset like +0200 or -0500.
+    let tz_offset: i64 = if toks.len() >= 5u64 {
+        let tz: str = toks.get_cloned(4u64) ?? ""
+        if tz.len() == 5u64 && (tz.starts_with("+") || tz.starts_with("-")) {
+            let sign: i64 = if tz.starts_with("-") { -1i64 } else { 1i64 }
+            let th: u64 = try { std.num.parse_u64(tz[1u64..3u64].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            let tm: u64 = try { std.num.parse_u64(tz[3u64..5u64].clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            sign * (th.to_i64() * 3_600i64 + tm.to_i64() * 60i64)
+        } else {
+            0i64
+        }
+    } else {
+        0i64
+    }
+    .Some(base_secs - tz_offset)
+}
+
+priv fn parse_feed_date_epoch(raw: str, fallback_epoch: i64) -> i64 {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return fallback_epoch
+    }
+    let rfc3339: Option<i64> = try {
+        let ts: std.time.Timestamp = std.time.parse_rfc3339(trimmed)?
+        .Some(ts.ns / 1_000_000_000i64)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if rfc3339 is .Some(epoch) {
+        return epoch
+    }
+    if parse_rfc2822_epoch(trimmed) is .Some(epoch) {
+        return epoch
+    }
+    fallback_epoch
+}
+
+priv fn strip_utf8_bom(data: [u8]) -> [u8] from { data } {
+    if data.len >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        data[3u64..data.len]
+    } else {
+        data
+    }
+}
+
+priv fn local_name_str(t: xml.Token, buf: [u8]) -> str {
+    let raw: [u8] = t.local(buf)
+    let s: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+    ascii_lower(s)
+}
+
+pub fn parse_rss_or_atom(
+    xml_body: str,
+    src: sieve.config.SourceConfig,
+    now_ns: i64,
+) -> Vec<sieve.model.Item> fails { IngestError } {
+    let items: Vec<sieve.model.Item> = []
+    let raw_bytes: [u8] = strip_utf8_bom(xml_body)
+    if raw_bytes.len == 0u64 {
+        return items
+    }
+
+    let scanner: xml.Scanner = xml.Scanner.new()
+    scanner.push(raw_bytes)
+    scanner.finish()
+
+    let in_entry: bool = false
+    let entry_tag: str = ""
+    let depth_in_entry: u64 = 0u64
+    let current_field: str = ""
+    let in_author: bool = false
+
+    let cur_id: str = ""
+    let cur_title: str = ""
+    let cur_link: str = ""
+    let cur_link_is_alternate: bool = false
+    let cur_desc: str = ""
+    let cur_content: str = ""
+    let cur_date: str = ""
+    let cur_author: str = ""
+    let cur_date_locked: bool = false
+    let cur_link_from_href: bool = false
+
+    let fallback_epoch: i64 = now_ns / 1_000_000_000i64
+
+    loop {
+        let step: xml.Step = try {
+            scanner.next()?
+        } catch {
+            e => fail IngestError.Parse {
+                source: src.name.clone(),
+                message: "malformed XML in RSS/Atom feed: $e",
+            },
+        }
+        match step {
+            .Token { token } => {
+                let buf: [u8] = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name: str = local_name_str(token, buf)
+                        if !in_entry {
+                            if name == "item" || name == "entry" {
+                                in_entry = true
+                                entry_tag = name
+                                depth_in_entry = 0u64
+                                current_field = ""
+                                in_author = false
+                                cur_id = ""
+                                cur_title = ""
+                                cur_link = ""
+                                cur_link_is_alternate = false
+                                cur_link_from_href = false
+                                cur_desc = ""
+                                cur_content = ""
+                                cur_date = ""
+                                cur_date_locked = false
+                                cur_author = ""
+                            }
+                        } else {
+                            depth_in_entry += 1u64
+                            if depth_in_entry == 1u64 {
+                                current_field = name.clone()
+                                if (name == "pubdate" || name == "updated" || name == "published") && !cur_date.trim().is_empty() {
+                                    cur_date_locked = true
+                                }
+                                if name == "author" {
+                                    in_author = true
+                                } else if name == "link" {
+                                    if token.attr(buf, "href") is .Some(href_attr) {
+                                        let href_val: str = href_attr.value(buf).trim()
+                                        let is_alt: bool = if token.attr(buf, "rel") is .Some(rel_attr) {
+                                            ascii_lower(rel_attr.value(buf).trim()) == "alternate"
+                                        } else {
+                                            true
+                                        }
+                                        if !href_val.is_empty() && (cur_link.is_empty() || (is_alt && !cur_link_is_alternate)) {
+                                            cur_link = href_val
+                                            cur_link_is_alternate = is_alt
+                                            cur_link_from_href = true
+                                        }
+                                    }
+                                }
+                            } else if depth_in_entry == 2u64 && in_author && name == "name" {
+                                current_field = "author_name"
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        if in_entry && depth_in_entry == 0u64 {
+                            let name: str = local_name_str(token, buf)
+                            if name == "link" {
+                                if token.attr(buf, "href") is .Some(href_attr) {
+                                    let href_val: str = href_attr.value(buf).trim()
+                                    let is_alt: bool = if token.attr(buf, "rel") is .Some(rel_attr) {
+                                        ascii_lower(rel_attr.value(buf).trim()) == "alternate"
+                                    } else {
+                                        true
+                                    }
+                                    if !href_val.is_empty() && (cur_link.is_empty() || (is_alt && !cur_link_is_alternate)) {
+                                        cur_link = href_val
+                                        cur_link_is_alternate = is_alt
+                                        cur_link_from_href = true
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        if in_entry {
+                            let name: str = local_name_str(token, buf)
+                            if depth_in_entry == 0u64 && name == entry_tag {
+                                let final_title: str = cur_title.trim()
+                                let final_url: str = cur_link.trim()
+                                let final_id: str = cur_id.trim()
+                                if final_id.is_empty() {
+                                    if !final_url.is_empty() {
+                                        final_id = final_url.clone()
+                                    } else {
+                                        final_id = "${src.name}#${items.len()}"
+                                    }
+                                }
+                                let final_text: str = if !cur_desc.trim().is_empty() {
+                                    cur_desc.trim()
+                                } else {
+                                    cur_content.trim()
+                                }
+                                let final_author: str = cur_author.trim()
+                                let created_epoch: i64 = parse_feed_date_epoch(cur_date, fallback_epoch)
+                                let item = sieve.model.Item {
+                                    id: final_id,
+                                    source_name: src.name.clone(),
+                                    kind: src.kind.clone(),
+                                    tags: clone_tags(src.tags.view_of()),
+                                    author_handle: normalize_handle(final_author),
+                                    author_name: final_author,
+                                    title: final_title,
+                                    text: final_text,
+                                    url: final_url,
+                                    quoted_id: .None,
+                                    retweeted_id: .None,
+                                    in_reply_to_id: .None,
+                                    likes: 0u64,
+                                    retweets: 0u64,
+                                    quotes: 0u64,
+                                    replies: 0u64,
+                                    views: 0u64,
+                                    created_at_epoch: created_epoch,
+                                    ingested_at_ns: now_ns,
+                                    raw_json: "{}",
+                                }
+                                items.push(move item)
+                                in_entry = false
+                                entry_tag = ""
+                                current_field = ""
+                                in_author = false
+                            } else if depth_in_entry > 0u64 {
+                                depth_in_entry -= 1u64
+                                if depth_in_entry == 0u64 {
+                                    current_field = ""
+                                    in_author = false
+                                } else if depth_in_entry == 1u64 && in_author {
+                                    current_field = "author"
+                                }
+                            }
+                        }
+                    },
+                    .Text | .Cdata => {
+                        if in_entry && !current_field.is_empty() {
+                            let piece: str = if token.kind is .Cdata {
+                                try {
+                                    std.text.from_utf8_slice(token.content(buf))?
+                                } catch {
+                                    std.Malformed { .. } => "",
+                                }
+                            } else {
+                                xml.decode(token.content(buf))
+                            }
+                            if current_field == "title" {
+                                cur_title.push(piece)
+                            } else if current_field == "link" {
+                                if !cur_link_from_href {
+                                    cur_link.push(piece)
+                                }
+                            } else if current_field == "guid" || current_field == "id" {
+                                cur_id.push(piece)
+                            } else if current_field == "description" || current_field == "summary" {
+                                cur_desc.push(piece)
+                            } else if current_field == "encoded" || current_field == "content" {
+                                cur_content.push(piece)
+                            } else if current_field == "pubdate" || current_field == "updated" || current_field == "published" {
+                                if !cur_date_locked {
+                                    cur_date.push(piece)
+                                }
+                            } else if current_field == "author" || current_field == "creator" || current_field == "author_name" {
+                                cur_author.push(piece)
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    items
+}

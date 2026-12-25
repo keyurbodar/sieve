@@ -1,0 +1,95 @@
+// Unit tests for `sieve.cli` argument parsing and output formatting.
+namespace sieve.cli
+
+priv fn parsed(line: str) -> SieveArgs fails { cli.Usage } {
+    cli.parse<SieveArgs>(line.split(" "))?
+}
+
+priv fn refused(line: str) -> bool {
+    try {
+        let _ = parsed(line)?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+}
+
+test "global flags work before and after subcommands" {
+    let a: SieveArgs = parsed("--config /tmp/sieve.toml --format json doctor")?
+    let b: SieveArgs = parsed("doctor --config /tmp/sieve.toml --format json")?
+    assert a == b
+    assert a.global.config == Option.Some("/tmp/sieve.toml")
+    assert a.global.format == Option.Some(OutputFormat.Json)
+    assert a.verb == Verb.Doctor
+}
+
+test "sync, daemon, query, and sql subcommands parse" {
+    assert parsed("sync")?.verb == Verb.Sync { source: .None }
+    assert parsed("sync feed_a")?.verb == Verb.Sync { source: .Some("feed_a") }
+    assert parsed("daemon")?.verb == Verb.Daemon { tick_sec: 30 }
+    assert parsed("daemon --tick-sec 10")?.verb == Verb.Daemon { tick_sec: 10 }
+    assert parsed("query launch -n 5")?.verb == Verb.Query { fts: "launch", limit: 5 }
+    assert parsed("sql SELECT")?.verb == Verb.Sql { query: "SELECT", limit: 100 }
+}
+
+test "graph, trends, brief, lint, diff, and mcp subcommands parse" {
+    assert parsed("graph alpha")?.verb == Verb.Graph { tag: "alpha", window: 168 }
+    assert parsed("graph alpha --window 48")?.verb == Verb.Graph { tag: "alpha", window: 48 }
+    assert parsed("trends alpha")?.verb == Verb.Trends { tag: "alpha", window: 24 }
+    assert parsed("brief main daily")?.verb == Verb.Brief { page: "main", series: "daily", window: .None }
+    assert parsed("brief main daily --window 72")?.verb == Verb.Brief {
+        page: "main",
+        series: "daily",
+        window: .Some(72),
+    }
+    assert parsed("lint draft.md --page main")?.verb == Verb.Lint { file: "draft.md", page: .Some("main") }
+    assert parsed("diff a.md b.md --tierlist")?.verb == Verb.Diff {
+        old_file: "a.md",
+        new_file: "b.md",
+        tierlist: true,
+    }
+    assert parsed("mcp")?.verb == Verb.Mcp { transport: .None, listen: .None }
+    assert parsed("mcp --transport http --listen 127.0.0.1:8788")?.verb == Verb.Mcp {
+        transport: .Some(.Http),
+        listen: .Some("127.0.0.1:8788"),
+    }
+}
+
+test "content subcommands parse" {
+    assert parsed("content approve c1")?.verb == Verb.Content { verb: ContentVerb.Approve { id: "c1" } }
+    assert parsed("content publish c1 --url https://example.org")?.verb == Verb.Content {
+        verb: ContentVerb.Publish { id: "c1", url: .Some("https://example.org") },
+    }
+    assert parsed("content reject c1")?.verb == Verb.Content { verb: ContentVerb.Reject { id: "c1" } }
+    assert parsed("content list --page main")?.verb == Verb.Content {
+        verb: ContentVerb.List { page: .Some("main"), status: .None },
+    }
+}
+
+test "invalid commands and formats are refused" {
+    assert refused("unknown_verb")
+    assert refused("doctor --format yaml")
+    assert refused("brief only_one_arg")
+}
+
+test "output sanitization and formatting work cleanly" {
+    assert one_line("a\x1b[31mb\r\n\tc") == "a [31mb c"
+    assert strip_controls("a\x1b[31mb\n") == "a[31mb\n"
+    assert format_from_name("json") == OutputFormat.Json
+    assert format_from_name("compact") == OutputFormat.Compact
+    assert format_from_name("markdown") == OutputFormat.Markdown
+    assert format_from_name("other") == OutputFormat.Markdown
+
+    let report = sieve.model.DoctorReport {
+        ok: true,
+        items_count: 10,
+        entities_count: 2,
+        edges_count: 3,
+        content_count: 1,
+        checks: [sieve.model.DoctorCheck { name: "db", status: "ok", detail: "ready" }],
+    }
+    let json_text: str = format_doctor(report, .Json, false)
+    assert std.json.decode<sieve.model.DoctorReport>(json_text)? == report
+    assert format_doctor(report, .Compact, false).contains("doctor HEALTHY")
+    assert format_doctor(report, .Markdown, false) == sieve.mcp.format_doctor_markdown(report)
+}

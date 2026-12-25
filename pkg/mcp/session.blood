@@ -1,0 +1,132 @@
+// Pure JSON-RPC handler behind the stdio and HTTP MCP transports.
+namespace sieve.mcp
+
+/// Precomputed answer to one `tools/call` request.
+@derive(Eq, Show)
+pub enum Prepared {
+    Done { json: str },
+    Failed { code: i32, message: str },
+}
+
+@derive(std.Json)
+pub struct ToolCallParams {
+    pub name: str
+    pub arguments: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct CancelledParams {
+    @std.Json(rename: "requestId")
+    request_id: jsonrpc.Id
+}
+
+priv const MAX_CANCELLED: u64 = 256
+
+/// State accumulated by one MCP session.
+pub struct Session {
+    priv initialized: bool
+    priv cancelled: Vec<jsonrpc.Id>
+    priv prepared: Vec<Prepared>
+    priv next_prepared: u64
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        initialized: false,
+        cancelled: [],
+        prepared: [],
+        next_prepared: 0,
+    }
+}
+
+pub fn Session.is_initialized(s: Session) -> bool { s.initialized }
+
+/// Reports whether the client cancelled `id`, and forgets the cancellation.
+pub fn Session.take_cancelled(mut s: Session, id: jsonrpc.Id) -> bool {
+    for i in 0..s.cancelled.len() {
+        if s.cancelled[i] == id {
+            let _ = s.cancelled.remove(i) ?? jsonrpc.Id.null()
+            return true
+        }
+    }
+    false
+}
+
+pub fn Session.clear_cancelled(mut s: Session) { s.cancelled.clear() }
+
+/// Queues the answer to the next `tools/call` encountered by `Session.respond`.
+pub fn Session.queue(mut s: Session, move answer: Prepared) { s.prepared.push(answer) }
+
+/// Answers one JSON-RPC payload (single or batch), appending to `out`.
+pub fn Session.respond(mut s: Session, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    let owned: Session = std.mem.replace<Session>(mut s, Session.new())
+    let server: jsonrpc.Server<Session> = jsonrpc.Server.new<Session>(move owned)
+    let answered: bool = server.handle_into(payload, mut out)
+    s = server.into_handler()
+    s.prepared.clear()
+    s.next_prepared = 0
+    answered
+}
+
+priv fn write_prepared(mut s: Session, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+    let answer: Option<Prepared> = s.prepared.get_cloned(s.next_prepared)
+    s.next_prepared += 1
+    match answer {
+        .Some(.Done { json }) => write_raw(json, mut out)?,
+        .Some(.Failed { code, message }) => fail jsonrpc.RpcError.new(code, message.clone()),
+        .None => fail jsonrpc.RpcError.internal_error("the request was not executed"),
+    }
+}
+
+priv fn write_raw(json: str, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+    let ok: bool = try {
+        out.raw(json)?
+        true
+    } catch {
+        jsonrpc.Error { .. } => false,
+    }
+    if !ok { fail jsonrpc.RpcError.internal_error("the result is not valid JSON") }
+}
+
+impl jsonrpc.Handler for Session {
+    fn call(mut h: Self, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        if req.method_eq("tools/call") {
+            write_prepared(mut h, mut out)?
+            return
+        }
+        if req.method_eq("initialize") {
+            write_raw(initialize_json(), mut out)?
+            return
+        }
+        if req.method_eq("ping") {
+            write_raw("{}", mut out)?
+            return
+        }
+        if req.method_eq("tools/list") {
+            write_raw(tools_list_json(), mut out)?
+            return
+        }
+        let name: str = try { req.method_str()? } catch { jsonrpc.Error { .. } => "" }
+        fail jsonrpc.RpcError.method_not_found_name(name)
+    }
+
+    fn notify(mut h: Self, req: jsonrpc.RequestView) {
+        if req.method_eq("notifications/initialized") {
+            h.initialized = true
+            return
+        }
+        if req.method_eq("notifications/cancelled") {
+            let id: Option<jsonrpc.Id> = try {
+                .Some(req.decode_params<CancelledParams>()?.request_id)
+            } catch {
+                jsonrpc.RpcError { .. } => .None,
+            }
+            if id is .Some(which) {
+                if h.cancelled.len() >= MAX_CANCELLED {
+                    let _ = h.cancelled.remove(0) ?? jsonrpc.Id.null()
+                }
+                h.cancelled.push(which.clone())
+            }
+        }
+    }
+}

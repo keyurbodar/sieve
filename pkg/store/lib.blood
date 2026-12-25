@@ -1,0 +1,978 @@
+namespace sieve.store
+
+// Persistent storage layer for Sieve on `bsqlite` (WAL + FTS5).
+// Schema mirrors `migrations/postgres.sql` plus `items_fts` and `kv_meta`.
+
+/// Highest on-disk schema version this build can read and write.
+pub const SCHEMA_VERSION: i64 = 1
+
+priv const BUSY_TIMEOUT_MS: i64 = 5000
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Open { path: str, message: str },
+    Query { op: str, message: str },
+}
+
+/// Open database handle. Linear: release it with [[close]].
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
+
+// ---- open / close ----
+
+/// Opens (creating parent directories and database when missing) in WAL mode and applies schema.
+pub fn open(db_path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let dir: str = std.path.parent(db_path) ?? ""
+    if dir.len() > 0 {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => fail StoreError.Open { path: db_path.clone(), message: "$e" }
+        }
+    }
+    let db = try { bsqlite.Database.open_rw(db_path)? } catch {
+        e => fail StoreError.Open { path: db_path.clone(), message: bsqlite.error_text(e) }
+    }
+    finish_open(move db, db_path, true)?
+}
+
+/// Opens a private in-memory database with the same schema as [[open]].
+pub fn open_memory() -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch {
+        e => fail StoreError.Open { path: ":memory:", message: bsqlite.error_text(e) }
+    }
+    finish_open(move db, ":memory:", false)?
+}
+
+/// Closes the database and releases its handle.
+pub fn close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn finish_open(move db: bsqlite.Database, path: str, wal: bool) -> Store needs { std.sys.Clock, std.sys.Fs } fails { StoreError } {
+    db.set_busy_timeout(std.time.millis(BUSY_TIMEOUT_MS))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let ready: Result<i64, bsqlite.Error> = try prepare_schema(mut db, wal)
+    match ready {
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail StoreError.Open { path: path.clone(), message: bsqlite.error_text(e) }
+        }
+        .Ok(found) => {
+            if found > SCHEMA_VERSION {
+                bsqlite.Database.close(move db)
+                fail StoreError.Open {
+                    path: path.clone(),
+                    message: "schema version $found is newer than supported $SCHEMA_VERSION",
+                }
+            }
+            Store { db: move db }
+        }
+    }
+}
+
+priv fn prepare_schema(mut db: bsqlite.Database, wal: bool) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = cell_i64(db.query("PRAGMA user_version")?, 0, 0)
+    if found >= SCHEMA_VERSION {
+        if found == SCHEMA_VERSION && wal { enable_wal(mut db)? }
+        return found
+    }
+    if wal { enable_wal(mut db)? }
+    for ddl in schema_statements() {
+        let _ = db.exec(ddl)?
+    }
+    let _ = db.exec("PRAGMA user_version = $SCHEMA_VERSION")?
+    found
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.query("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+}
+
+priv fn schema_statements() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS items(rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, source_name TEXT NOT NULL, kind TEXT NOT NULL, tags_csv TEXT NOT NULL DEFAULT '', author_handle TEXT NOT NULL DEFAULT '', author_name TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', quoted_id TEXT, retweeted_id TEXT, in_reply_to_id TEXT, likes INTEGER NOT NULL DEFAULT 0, retweets INTEGER NOT NULL DEFAULT 0, quotes INTEGER NOT NULL DEFAULT 0, replies INTEGER NOT NULL DEFAULT 0, views INTEGER NOT NULL DEFAULT 0, created_at_epoch INTEGER NOT NULL DEFAULT 0, ingested_at_ns INTEGER NOT NULL DEFAULT 0, raw_json TEXT NOT NULL DEFAULT '{}')",
+        "CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at_epoch DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_name, created_at_epoch DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_items_author ON items(author_handle, created_at_epoch DESC)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(id, author_handle, title, text, tags_csv, tokenize='porter unicode61 remove_diacritics 2')",
+        "CREATE TABLE IF NOT EXISTS metric_snapshots(id INTEGER PRIMARY KEY, item_id TEXT NOT NULL, likes INTEGER NOT NULL DEFAULT 0, retweets INTEGER NOT NULL DEFAULT 0, quotes INTEGER NOT NULL DEFAULT 0, replies INTEGER NOT NULL DEFAULT 0, views INTEGER NOT NULL DEFAULT 0, captured_at_ns INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_snapshots_item ON metric_snapshots(item_id, captured_at_ns DESC)",
+        "CREATE TABLE IF NOT EXISTS entities(handle TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', tags_csv TEXT NOT NULL DEFAULT '', entity_type TEXT NOT NULL DEFAULT 'unknown', is_native INTEGER NOT NULL DEFAULT 1, is_vip INTEGER NOT NULL DEFAULT 0, is_official INTEGER NOT NULL DEFAULT 0, partner_status TEXT NOT NULL DEFAULT 'none', followers INTEGER NOT NULL DEFAULT 0, median_views INTEGER NOT NULL DEFAULT 0, median_likes INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', updated_at_ns INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS edges(src_handle TEXT NOT NULL, dst_handle TEXT NOT NULL, kind TEXT NOT NULL, weight INTEGER NOT NULL DEFAULT 1, item_id TEXT NOT NULL, tags_csv TEXT NOT NULL DEFAULT '', created_at_epoch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (src_handle, dst_handle, kind, item_id))",
+        "CREATE INDEX IF NOT EXISTS idx_edges_created ON edges(created_at_epoch DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_handle, created_at_epoch DESC)",
+        "CREATE TABLE IF NOT EXISTS content_items(id TEXT PRIMARY KEY, page TEXT NOT NULL, series TEXT NOT NULL, status TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', published_url TEXT, created_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_content_page ON content_items(page, status, updated_at_ns DESC)",
+        "CREATE TABLE IF NOT EXISTS content_links(content_id TEXT NOT NULL, link_kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY (content_id, link_kind, target_id))",
+        "CREATE TABLE IF NOT EXISTS source_runs(id INTEGER PRIMARY KEY, source_name TEXT NOT NULL, started_at_ns INTEGER NOT NULL, finished_at_ns INTEGER NOT NULL, ok INTEGER NOT NULL, items_added INTEGER NOT NULL DEFAULT 0, error_message TEXT NOT NULL DEFAULT '')",
+        "CREATE INDEX IF NOT EXISTS idx_source_runs_name ON source_runs(source_name, finished_at_ns DESC)",
+        "CREATE TABLE IF NOT EXISTS kv_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    ]
+}
+
+// ---- low-level helpers ----
+
+priv fn query_error(op: str, e: bsqlite.Error) -> StoreError {
+    StoreError.Query { op: op.clone(), message: bsqlite.error_text(e) }
+}
+
+priv fn run_query(mut s: Store, op: str, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try { s.db.query_params(sql, params)? } catch { e => fail query_error(op, e) }
+}
+
+priv fn run_exec(mut s: Store, op: str, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    try { s.db.exec_params(sql, params)? } catch { e => fail query_error(op, e) }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rs.cell(row, col) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    cell_i64(rs, row, col) != 0
+}
+
+priv fn cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    v.as_str()
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    cell_opt_str(rs, row, col) ?? ""
+}
+
+priv fn opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    if o is .Some(v) { bsqlite.OwnedVal.text(v) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn u64_to_sql(n: u64) -> i64 {
+    if n > 9223372036854775807u64 { std.i64.MAX } else { n.to_i64() }
+}
+
+priv fn join_tags(tags: Vec<str>) -> str {
+    let out: str = ""
+    for t in tags {
+        let clean = t.trim()
+        if clean.len() == 0 { continue }
+        if out.len() > 0 { out.push(",") }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn split_tags(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if csv.len() == 0 { return out }
+    for part in csv.split(",") {
+        let clean = part.trim()
+        if clean.len() > 0 { out.push(clean) }
+    }
+    out
+}
+
+priv fn tag_like_pattern(tag: str) -> str {
+    let escaped = tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%,$escaped,%"
+}
+
+// ---- items & FTS ----
+
+priv const ITEM_COLS: str = "id, source_name, kind, tags_csv, author_handle, author_name, title, text, url, quoted_id, retweeted_id, in_reply_to_id, likes, retweets, quotes, replies, views, created_at_epoch, ingested_at_ns, raw_json"
+
+priv fn decode_item_row(rs: bsqlite.RowSet, row: u64) -> sieve.model.Item {
+    sieve.model.Item {
+        id: cell_str(rs, row, 0),
+        source_name: cell_str(rs, row, 1),
+        kind: cell_str(rs, row, 2),
+        tags: split_tags(cell_str(rs, row, 3)),
+        author_handle: cell_str(rs, row, 4),
+        author_name: cell_str(rs, row, 5),
+        title: cell_str(rs, row, 6),
+        text: cell_str(rs, row, 7),
+        url: cell_str(rs, row, 8),
+        quoted_id: cell_opt_str(rs, row, 9),
+        retweeted_id: cell_opt_str(rs, row, 10),
+        in_reply_to_id: cell_opt_str(rs, row, 11),
+        likes: cell_u64(rs, row, 12),
+        retweets: cell_u64(rs, row, 13),
+        quotes: cell_u64(rs, row, 14),
+        replies: cell_u64(rs, row, 15),
+        views: cell_u64(rs, row, 16),
+        created_at_epoch: cell_i64(rs, row, 17),
+        ingested_at_ns: cell_i64(rs, row, 18),
+        raw_json: cell_str(rs, row, 19),
+    }
+}
+
+/// Upserts `items` and updates `items_fts` in a single WAL transaction. Returns the number of
+/// newly inserted items (items whose `id` did not previously exist).
+pub fn upsert_items_batch(mut s: Store, items: [sieve.model.Item]) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    if items.len() == 0 { return 0 }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let inserted: u64 = 0
+            for item in items {
+                if item.id.len() > 0 {
+                    if write_item(mut tx, item)? { inserted += 1 }
+                }
+            }
+            inserted
+        })?
+    } catch { e => fail query_error("upsert_items_batch", e) }
+}
+
+priv fn write_item(mut db: bsqlite.Database, item: sieve.model.Item) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tags_csv = join_tags(item.tags)
+    let old = db.query_params("SELECT rid FROM items WHERE id = ?1", [bsqlite.OwnedVal.text(item.id)])?
+    let existed = old.len() > 0
+
+    let row = db.returning_params(
+        "INSERT INTO items(id, source_name, kind, tags_csv, author_handle, author_name, title, text, url, quoted_id, retweeted_id, in_reply_to_id, likes, retweets, quotes, replies, views, created_at_epoch, ingested_at_ns, raw_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT(id) DO UPDATE SET source_name = excluded.source_name, kind = excluded.kind, tags_csv = excluded.tags_csv, author_handle = excluded.author_handle, author_name = excluded.author_name, title = excluded.title, text = excluded.text, url = excluded.url, quoted_id = excluded.quoted_id, retweeted_id = excluded.retweeted_id, in_reply_to_id = excluded.in_reply_to_id, likes = excluded.likes, retweets = excluded.retweets, quotes = excluded.quotes, replies = excluded.replies, views = excluded.views, created_at_epoch = excluded.created_at_epoch, ingested_at_ns = excluded.ingested_at_ns, raw_json = excluded.raw_json RETURNING rid",
+        [
+            bsqlite.OwnedVal.text(item.id),
+            bsqlite.OwnedVal.text(item.source_name),
+            bsqlite.OwnedVal.text(item.kind),
+            bsqlite.OwnedVal.text(tags_csv),
+            bsqlite.OwnedVal.text(item.author_handle),
+            bsqlite.OwnedVal.text(item.author_name),
+            bsqlite.OwnedVal.text(item.title),
+            bsqlite.OwnedVal.text(item.text),
+            bsqlite.OwnedVal.text(item.url),
+            opt_text(item.quoted_id),
+            opt_text(item.retweeted_id),
+            opt_text(item.in_reply_to_id),
+            bsqlite.OwnedVal.Int(u64_to_sql(item.likes)),
+            bsqlite.OwnedVal.Int(u64_to_sql(item.retweets)),
+            bsqlite.OwnedVal.Int(u64_to_sql(item.quotes)),
+            bsqlite.OwnedVal.Int(u64_to_sql(item.replies)),
+            bsqlite.OwnedVal.Int(u64_to_sql(item.views)),
+            bsqlite.OwnedVal.Int(item.created_at_epoch),
+            bsqlite.OwnedVal.Int(item.ingested_at_ns),
+            bsqlite.OwnedVal.text(item.raw_json),
+        ],
+    )?
+    let rid = cell_i64(row, 0, 0)
+    if existed {
+        let _ = db.exec_params("DELETE FROM items_fts WHERE rowid = ?1", [bsqlite.OwnedVal.Int(rid)])?
+    }
+    let _ = db.exec_params(
+        "INSERT INTO items_fts(rowid, id, author_handle, title, text, tags_csv) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            bsqlite.OwnedVal.Int(rid),
+            bsqlite.OwnedVal.text(item.id),
+            bsqlite.OwnedVal.text(std.text.ascii_lower_str(item.author_handle)),
+            bsqlite.OwnedVal.text(item.title),
+            bsqlite.OwnedVal.text(item.text),
+            bsqlite.OwnedVal.text(tags_csv),
+        ],
+    )?
+    !existed
+}
+
+/// Full-text search over indexed items, newest first. Any user input is safely quoted.
+pub fn search_fts(mut s: Store, query: str, limit: u64) -> Vec<sieve.model.Item> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<sieve.model.Item> = []
+    let expr = fts_match_expr(query)
+    if expr.len() == 0 || limit == 0 { return out }
+    let rs = run_query(
+        mut s,
+        "search_fts",
+        "SELECT i.id, i.source_name, i.kind, i.tags_csv, i.author_handle, i.author_name, i.title, i.text, i.url, i.quoted_id, i.retweeted_id, i.in_reply_to_id, i.likes, i.retweets, i.quotes, i.replies, i.views, i.created_at_epoch, i.ingested_at_ns, i.raw_json FROM items i JOIN items_fts f ON i.rid = f.rowid WHERE items_fts MATCH ?1 ORDER BY i.created_at_epoch DESC, i.rid DESC LIMIT ?2",
+        [bsqlite.OwnedVal.text(expr), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+    )?
+    for row in 0u64..rs.len() {
+        out.push(decode_item_row(rs, row))
+    }
+    out
+}
+
+priv fn fts_match_expr(query: str) -> str {
+    let q: [u8] = query
+    let n: u64 = query.len()
+    let out: str = ""
+    let at: u64 = 0
+    while at < n {
+        if q[at] <= ' ' {
+            at += 1
+            continue
+        }
+        let phrase = q[at] == '"'
+        if phrase { at += 1 }
+        let start = at
+        while at < n && q[at] != '"' && (phrase || q[at] > ' ') { at += 1 }
+        let end = at
+        if phrase && at < n { at += 1 }
+        let prefix = false
+        if !phrase {
+            while end > start && q[end - 1] == '*' {
+                end -= 1
+                prefix = true
+            }
+        }
+        if end > start {
+            if out.len() > 0 { out.push(" ") }
+            out.push("\"")
+            out.push(query[start..end])
+            out.push(if prefix { "\"*" } else { "\"" })
+        }
+    }
+    out
+}
+
+/// Lists items created at or after `since_epoch`. If `tag` is empty, matches all tags.
+pub fn list_items_window(mut s: Store, tag: str, since_epoch: i64, limit: u64) -> Vec<sieve.model.Item> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<sieve.model.Item> = []
+    if limit == 0 { return out }
+    let rs = if tag.len() == 0 {
+        run_query(
+            mut s,
+            "list_items_window",
+            "SELECT $ITEM_COLS FROM items WHERE created_at_epoch >= ?1 ORDER BY created_at_epoch DESC, rid DESC LIMIT ?2",
+            [bsqlite.OwnedVal.Int(since_epoch), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+        )?
+    } else {
+        run_query(
+            mut s,
+            "list_items_window",
+            "SELECT $ITEM_COLS FROM items WHERE created_at_epoch >= ?1 AND (',' || tags_csv || ',') LIKE ?2 ESCAPE '\\' ORDER BY created_at_epoch DESC, rid DESC LIMIT ?3",
+            [
+                bsqlite.OwnedVal.Int(since_epoch),
+                bsqlite.OwnedVal.text(tag_like_pattern(tag)),
+                bsqlite.OwnedVal.Int(u64_to_sql(limit)),
+            ],
+        )?
+    }
+    for row in 0u64..rs.len() {
+        out.push(decode_item_row(rs, row))
+    }
+    out
+}
+
+// ---- metric snapshots ----
+
+/// Inserts a batch of metric snapshots in one transaction.
+pub fn insert_snapshots_batch(mut s: Store, snaps: [sieve.model.MetricSnapshot]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if snaps.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for snap in snaps {
+                if snap.item_id.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT INTO metric_snapshots(item_id, likes, retweets, quotes, replies, views, captured_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    [
+                        bsqlite.OwnedVal.text(snap.item_id),
+                        bsqlite.OwnedVal.Int(u64_to_sql(snap.likes)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(snap.retweets)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(snap.quotes)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(snap.replies)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(snap.views)),
+                        bsqlite.OwnedVal.Int(snap.captured_at_ns),
+                    ],
+                )?
+            }
+        })?
+    } catch { e => fail query_error("insert_snapshots_batch", e) }
+}
+
+// ---- entities ----
+
+/// Upserts a batch of curated entities in one transaction (e.g. from CSV/Sheets).
+/// Preserves existing non-zero follower/view/like metrics and non-empty notes when omitted.
+pub fn upsert_entities_batch(mut s: Store, entities: [sieve.model.Entity]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if entities.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for ent in entities {
+                if ent.handle.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT INTO entities(handle, name, tags_csv, entity_type, is_native, is_vip, is_official, partner_status, followers, median_views, median_likes, notes, updated_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(handle) DO UPDATE SET name = CASE WHEN excluded.name != '' THEN excluded.name ELSE entities.name END, tags_csv = excluded.tags_csv, entity_type = excluded.entity_type, is_native = excluded.is_native, is_vip = excluded.is_vip, is_official = excluded.is_official, partner_status = excluded.partner_status, followers = CASE WHEN excluded.followers > 0 THEN excluded.followers ELSE entities.followers END, median_views = CASE WHEN excluded.median_views > 0 THEN excluded.median_views ELSE entities.median_views END, median_likes = CASE WHEN excluded.median_likes > 0 THEN excluded.median_likes ELSE entities.median_likes END, notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE entities.notes END, updated_at_ns = excluded.updated_at_ns",
+                    [
+                        bsqlite.OwnedVal.text(ent.handle),
+                        bsqlite.OwnedVal.text(ent.name),
+                        bsqlite.OwnedVal.text(join_tags(ent.tags)),
+                        bsqlite.OwnedVal.text(ent.entity_type),
+                        bsqlite.OwnedVal.bool(ent.is_native),
+                        bsqlite.OwnedVal.bool(ent.is_vip),
+                        bsqlite.OwnedVal.bool(ent.is_official),
+                        bsqlite.OwnedVal.text(ent.partner_status),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.followers)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.median_views)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.median_likes)),
+                        bsqlite.OwnedVal.text(ent.notes),
+                        bsqlite.OwnedVal.Int(ent.updated_at_ns),
+                    ],
+                )?
+            }
+        })?
+    } catch { e => fail query_error("upsert_entities_batch", e) }
+}
+
+/// Passively upserts X-discovered entities without overwriting curated flags
+/// (`partner_status`, `is_vip`, `is_official`, `is_native`, `entity_type`, `notes`).
+pub fn upsert_passive_entities_batch(mut s: Store, entities: [sieve.model.Entity]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if entities.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for ent in entities {
+                if ent.handle.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT INTO entities(handle, name, tags_csv, entity_type, is_native, is_vip, is_official, partner_status, followers, median_views, median_likes, notes, updated_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(handle) DO UPDATE SET name = CASE WHEN excluded.name != '' THEN excluded.name ELSE entities.name END, tags_csv = CASE WHEN entities.tags_csv = '' THEN excluded.tags_csv ELSE entities.tags_csv END, followers = CASE WHEN excluded.followers > 0 THEN excluded.followers ELSE entities.followers END, notes = CASE WHEN entities.notes = '' THEN excluded.notes ELSE entities.notes END, updated_at_ns = excluded.updated_at_ns",
+                    [
+                        bsqlite.OwnedVal.text(ent.handle),
+                        bsqlite.OwnedVal.text(ent.name),
+                        bsqlite.OwnedVal.text(join_tags(ent.tags)),
+                        bsqlite.OwnedVal.text(ent.entity_type),
+                        bsqlite.OwnedVal.bool(ent.is_native),
+                        bsqlite.OwnedVal.bool(ent.is_vip),
+                        bsqlite.OwnedVal.bool(ent.is_official),
+                        bsqlite.OwnedVal.text(ent.partner_status),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.followers)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.median_views)),
+                        bsqlite.OwnedVal.Int(u64_to_sql(ent.median_likes)),
+                        bsqlite.OwnedVal.text(ent.notes),
+                        bsqlite.OwnedVal.Int(ent.updated_at_ns),
+                    ],
+                )?
+            }
+        })?
+    } catch { e => fail query_error("upsert_passive_entities_batch", e) }
+}
+
+/// Lists entities, optionally filtered by `tag` (empty string matches all).
+pub fn list_entities(mut s: Store, tag: str) -> Vec<sieve.model.Entity> needs { std.sys.Fs } fails { StoreError } {
+    let cols = "handle, name, tags_csv, entity_type, is_native, is_vip, is_official, partner_status, followers, median_views, median_likes, notes, updated_at_ns"
+    let rs = if tag.len() == 0 {
+        run_query(mut s, "list_entities", "SELECT $cols FROM entities ORDER BY handle", [])?
+    } else {
+        run_query(
+            mut s,
+            "list_entities",
+            "SELECT $cols FROM entities WHERE (',' || tags_csv || ',') LIKE ?1 ESCAPE '\\' ORDER BY handle",
+            [bsqlite.OwnedVal.text(tag_like_pattern(tag))],
+        )?
+    }
+    let out: Vec<sieve.model.Entity> = []
+    for row in 0u64..rs.len() {
+        out.push(sieve.model.Entity {
+            handle: cell_str(rs, row, 0),
+            name: cell_str(rs, row, 1),
+            tags: split_tags(cell_str(rs, row, 2)),
+            entity_type: cell_str(rs, row, 3),
+            is_native: cell_bool(rs, row, 4),
+            is_vip: cell_bool(rs, row, 5),
+            is_official: cell_bool(rs, row, 6),
+            partner_status: cell_str(rs, row, 7),
+            followers: cell_u64(rs, row, 8),
+            median_views: cell_u64(rs, row, 9),
+            median_likes: cell_u64(rs, row, 10),
+            notes: cell_str(rs, row, 11),
+            updated_at_ns: cell_i64(rs, row, 12),
+        })
+    }
+    out
+}
+
+/// Returns all handles marked with `partner_status = 'blacklisted'`.
+pub fn blacklisted_handles(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(
+        mut s,
+        "blacklisted_handles",
+        "SELECT handle FROM entities WHERE partner_status = 'blacklisted' ORDER BY handle",
+        [],
+    )?
+    let out: Vec<str> = []
+    for row in 0u64..rs.len() {
+        out.push(cell_str(rs, row, 0))
+    }
+    out
+}
+
+// ---- edges ----
+
+/// Upserts a batch of attention-graph edges in one transaction.
+pub fn upsert_edges_batch(mut s: Store, edges: [sieve.model.Edge]) -> () needs { std.sys.Fs } fails { StoreError } {
+    if edges.len() == 0 { return }
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for edge in edges {
+                if edge.src_handle.len() == 0 || edge.dst_handle.len() == 0 || edge.item_id.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT INTO edges(src_handle, dst_handle, kind, weight, item_id, tags_csv, created_at_epoch) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(src_handle, dst_handle, kind, item_id) DO UPDATE SET weight = excluded.weight, tags_csv = excluded.tags_csv, created_at_epoch = excluded.created_at_epoch",
+                    [
+                        bsqlite.OwnedVal.text(edge.src_handle),
+                        bsqlite.OwnedVal.text(edge.dst_handle),
+                        bsqlite.OwnedVal.text(edge.kind),
+                        bsqlite.OwnedVal.Int(edge.weight.to_i64()),
+                        bsqlite.OwnedVal.text(edge.item_id),
+                        bsqlite.OwnedVal.text(join_tags(edge.tags)),
+                        bsqlite.OwnedVal.Int(edge.created_at_epoch),
+                    ],
+                )?
+            }
+        })?
+    } catch { e => fail query_error("upsert_edges_batch", e) }
+}
+
+/// Lists edges created at or after `since_epoch`. If `tag` is empty, matches all tags.
+pub fn list_edges_window(mut s: Store, tag: str, since_epoch: i64) -> Vec<sieve.model.Edge> needs { std.sys.Fs } fails { StoreError } {
+    let cols = "src_handle, dst_handle, kind, weight, item_id, tags_csv, created_at_epoch"
+    let rs = if tag.len() == 0 {
+        run_query(
+            mut s,
+            "list_edges_window",
+            "SELECT $cols FROM edges WHERE created_at_epoch >= ?1 ORDER BY created_at_epoch DESC",
+            [bsqlite.OwnedVal.Int(since_epoch)],
+        )?
+    } else {
+        run_query(
+            mut s,
+            "list_edges_window",
+            "SELECT $cols FROM edges WHERE created_at_epoch >= ?1 AND (',' || tags_csv || ',') LIKE ?2 ESCAPE '\\' ORDER BY created_at_epoch DESC",
+            [bsqlite.OwnedVal.Int(since_epoch), bsqlite.OwnedVal.text(tag_like_pattern(tag))],
+        )?
+    }
+    let out: Vec<sieve.model.Edge> = []
+    for row in 0u64..rs.len() {
+        out.push(sieve.model.Edge {
+            src_handle: cell_str(rs, row, 0),
+            dst_handle: cell_str(rs, row, 1),
+            kind: cell_str(rs, row, 2),
+            weight: cell_u64(rs, row, 3).to_u32(),
+            item_id: cell_str(rs, row, 4),
+            tags: split_tags(cell_str(rs, row, 5)),
+            created_at_epoch: cell_i64(rs, row, 6),
+        })
+    }
+    out
+}
+
+// ---- editorial content & coverage memory ----
+
+/// Saves (inserts or updates) a `ContentItem` and its `content_links` in one transaction.
+pub fn save_content(mut s: Store, item: sieve.model.ContentItem) -> () needs { std.sys.Fs } fails { StoreError } {
+    try {
+        s.db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let _ = tx.exec_params(
+                "INSERT INTO content_items(id, page, series, status, title, body, published_url, created_at_ns, updated_at_ns) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET page = excluded.page, series = excluded.series, status = excluded.status, title = excluded.title, body = excluded.body, published_url = excluded.published_url, updated_at_ns = excluded.updated_at_ns",
+                [
+                    bsqlite.OwnedVal.text(item.id),
+                    bsqlite.OwnedVal.text(item.page),
+                    bsqlite.OwnedVal.text(item.series),
+                    bsqlite.OwnedVal.text(item.status),
+                    bsqlite.OwnedVal.text(item.title),
+                    bsqlite.OwnedVal.text(item.body),
+                    opt_text(item.published_url),
+                    bsqlite.OwnedVal.Int(item.created_at_ns),
+                    bsqlite.OwnedVal.Int(item.updated_at_ns),
+                ],
+            )?
+            let _ = tx.exec_params("DELETE FROM content_links WHERE content_id = ?1", [bsqlite.OwnedVal.text(item.id)])?
+            for tid in item.covered_item_ids {
+                if tid.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO content_links(content_id, link_kind, target_id) VALUES(?1, 'item', ?2)",
+                    [bsqlite.OwnedVal.text(item.id), bsqlite.OwnedVal.text(tid)],
+                )?
+            }
+            for h in item.covered_handles {
+                if h.len() == 0 { continue }
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO content_links(content_id, link_kind, target_id) VALUES(?1, 'handle', ?2)",
+                    [bsqlite.OwnedVal.text(item.id), bsqlite.OwnedVal.text(h)],
+                )?
+            }
+        })?
+    } catch { e => fail query_error("save_content", e) }
+}
+
+/// Updates the status (and optionally `published_url`) of content `id`. Returns `true` if a row
+/// was updated.
+pub fn update_content_status(mut s: Store, id: str, status: str, published_url: Option<str>, now_ns: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let outcome = if published_url is .Some(url) {
+        run_exec(
+            mut s,
+            "update_content_status",
+            "UPDATE content_items SET status = ?1, published_url = ?2, updated_at_ns = ?3 WHERE id = ?4",
+            [
+                bsqlite.OwnedVal.text(status),
+                bsqlite.OwnedVal.text(url),
+                bsqlite.OwnedVal.Int(now_ns),
+                bsqlite.OwnedVal.text(id),
+            ],
+        )?
+    } else {
+        run_exec(
+            mut s,
+            "update_content_status",
+            "UPDATE content_items SET status = ?1, updated_at_ns = ?2 WHERE id = ?3",
+            [
+                bsqlite.OwnedVal.text(status),
+                bsqlite.OwnedVal.Int(now_ns),
+                bsqlite.OwnedVal.text(id),
+            ],
+        )?
+    }
+    outcome > 0
+}
+
+/// Lists content items optionally filtered by `page` and `status`, newest updated first.
+pub fn list_content(mut s: Store, page: Option<str>, status: Option<str>, limit: u64) -> Vec<sieve.model.ContentItem> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<sieve.model.ContentItem> = []
+    if limit == 0 { return out }
+    let p_val: str = if page is .Some(p) { p.clone() } else { "" }
+    let s_val: str = if status is .Some(st) { st.clone() } else { "" }
+    let has_page = p_val.len() > 0
+    let has_status = s_val.len() > 0
+
+    let rs = if has_page && has_status {
+        run_query(
+            mut s,
+            "list_content",
+            "SELECT id, page, series, status, title, body, published_url, created_at_ns, updated_at_ns FROM content_items WHERE page = ?1 AND status = ?2 ORDER BY updated_at_ns DESC, id DESC LIMIT ?3",
+            [bsqlite.OwnedVal.text(p_val), bsqlite.OwnedVal.text(s_val), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+        )?
+    } else if has_page {
+        run_query(
+            mut s,
+            "list_content",
+            "SELECT id, page, series, status, title, body, published_url, created_at_ns, updated_at_ns FROM content_items WHERE page = ?1 ORDER BY updated_at_ns DESC, id DESC LIMIT ?2",
+            [bsqlite.OwnedVal.text(p_val), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+        )?
+    } else if has_status {
+        run_query(
+            mut s,
+            "list_content",
+            "SELECT id, page, series, status, title, body, published_url, created_at_ns, updated_at_ns FROM content_items WHERE status = ?1 ORDER BY updated_at_ns DESC, id DESC LIMIT ?2",
+            [bsqlite.OwnedVal.text(s_val), bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+        )?
+    } else {
+        run_query(
+            mut s,
+            "list_content",
+            "SELECT id, page, series, status, title, body, published_url, created_at_ns, updated_at_ns FROM content_items ORDER BY updated_at_ns DESC, id DESC LIMIT ?1",
+            [bsqlite.OwnedVal.Int(u64_to_sql(limit))],
+        )?
+    }
+
+    for row in 0u64..rs.len() {
+        let cid = cell_str(rs, row, 0)
+        let links = run_query(
+            mut s,
+            "list_content_links",
+            "SELECT link_kind, target_id FROM content_links WHERE content_id = ?1 ORDER BY link_kind, target_id",
+            [bsqlite.OwnedVal.text(cid)],
+        )?
+        let item_ids: Vec<str> = []
+        let handles: Vec<str> = []
+        for lr in 0u64..links.len() {
+            let kind = cell_str(links, lr, 0)
+            let target = cell_str(links, lr, 1)
+            if kind == "item" { item_ids.push(target) }
+            else if kind == "handle" { handles.push(target) }
+        }
+        out.push(sieve.model.ContentItem {
+            id: cid,
+            page: cell_str(rs, row, 1),
+            series: cell_str(rs, row, 2),
+            status: cell_str(rs, row, 3),
+            title: cell_str(rs, row, 4),
+            body: cell_str(rs, row, 5),
+            published_url: cell_opt_str(rs, row, 6),
+            covered_item_ids: move item_ids,
+            covered_handles: move handles,
+            created_at_ns: cell_i64(rs, row, 7),
+            updated_at_ns: cell_i64(rs, row, 8),
+        })
+    }
+    out
+}
+
+/// Returns item IDs already covered by approved or published content for `page` since `since_ns`.
+pub fn covered_item_ids(mut s: Store, page: str, since_ns: i64) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    covered_links(mut s, page, since_ns, "item")?
+}
+
+/// Returns handles already covered by approved or published content for `page` since `since_ns`.
+pub fn covered_handles(mut s: Store, page: str, since_ns: i64) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    covered_links(mut s, page, since_ns, "handle")?
+}
+
+priv fn covered_links(mut s: Store, page: str, since_ns: i64, link_kind: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(
+        mut s,
+        "covered_links",
+        "SELECT DISTINCT l.target_id FROM content_links l JOIN content_items c ON c.id = l.content_id WHERE c.page = ?1 AND c.status IN ('approved', 'published') AND c.updated_at_ns >= ?2 AND l.link_kind = ?3 ORDER BY l.target_id",
+        [bsqlite.OwnedVal.text(page), bsqlite.OwnedVal.Int(since_ns), bsqlite.OwnedVal.text(link_kind)],
+    )?
+    let out: Vec<str> = []
+    for row in 0u64..rs.len() {
+        out.push(cell_str(rs, row, 0))
+    }
+    out
+}
+
+// ---- source runs ----
+
+/// Records one ingestion source run.
+pub fn record_source_run(mut s: Store, run: sieve.model.SourceRun) -> () needs { std.sys.Fs } fails { StoreError } {
+    let _ = run_exec(
+        mut s,
+        "record_source_run",
+        "INSERT INTO source_runs(source_name, started_at_ns, finished_at_ns, ok, items_added, error_message) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            bsqlite.OwnedVal.text(run.source_name),
+            bsqlite.OwnedVal.Int(run.started_at_ns),
+            bsqlite.OwnedVal.Int(run.finished_at_ns),
+            bsqlite.OwnedVal.bool(run.ok),
+            bsqlite.OwnedVal.Int(u64_to_sql(run.items_added)),
+            bsqlite.OwnedVal.text(run.error_message),
+        ],
+    )?
+}
+
+/// Returns the most recent run for each source, ordered by most recent `finished_at_ns` first.
+pub fn latest_source_runs(mut s: Store) -> Vec<sieve.model.SourceRun> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(
+        mut s,
+        "latest_source_runs",
+        "SELECT source_name, started_at_ns, finished_at_ns, ok, items_added, error_message FROM source_runs ORDER BY finished_at_ns DESC, id DESC",
+        [],
+    )?
+    let seen: Set<str> = Set.new()
+    let out: Vec<sieve.model.SourceRun> = []
+    for row in 0u64..rs.len() {
+        let name = cell_str(rs, row, 0)
+        if seen.contains(name) { continue }
+        let _ = seen.insert(name.clone())
+        out.push(sieve.model.SourceRun {
+            source_name: name,
+            started_at_ns: cell_i64(rs, row, 1),
+            finished_at_ns: cell_i64(rs, row, 2),
+            ok: cell_bool(rs, row, 3),
+            items_added: cell_u64(rs, row, 4),
+            error_message: cell_str(rs, row, 5),
+        })
+    }
+    out
+}
+
+// ---- read-only SQL to JSON ----
+
+/// Executes a single read-only `SELECT` or `PRAGMA` query and returns a JSON array of row objects.
+/// Rejects mutating statements and multi-statement SQL.
+pub fn query_readonly_json(mut s: Store, sql_text: str, max_rows: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    let clean = validate_readonly_sql(sql_text)?
+    if max_rows == 0 { return "[]" }
+    let rs = try { s.db.query(clean)? } catch { e => fail query_error("query_readonly_json", e) }
+    let limit = std.num.min(rs.len(), max_rows)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for row in 0u64..limit {
+        if row > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        let col_count = rs.columns.len()
+        for col in 0u64..col_count {
+            if col > 0 { out.push_byte(',') }
+            let col_name = rs.columns[col].name
+            out.push_str(std.json.encode<str>(col_name))
+            out.push_byte(':')
+            if rs.cell(row, col) is .Some(val) {
+                push_val_json(mut out, val)
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail StoreError.Query { op: "query_readonly_json", message: "non-UTF-8 JSON output" }
+    }
+}
+
+priv fn validate_readonly_sql(sql_text: str) -> str fails { StoreError } {
+    let trimmed = strip_leading_sql_comments(sql_text.trim())
+    // Strip a single trailing semicolon and whitespace.
+    let end: u64 = trimmed.len()
+    let b: [u8] = trimmed
+    while end > 0 && (b[end - 1] <= ' ' || b[end - 1] == ';') {
+        end -= 1
+    }
+    if end == 0 {
+        fail StoreError.Query { op: "query_readonly_json", message: "empty SQL statement" }
+    }
+    let clean: str = trimmed[0..end].clone()
+    if has_unquoted_semicolon(clean) {
+        fail StoreError.Query { op: "query_readonly_json", message: "multiple SQL statements are not allowed" }
+    }
+    let kw = first_sql_word(clean)
+    if kw == "select" { return clean }
+    if kw == "pragma" {
+        if has_unquoted_byte(clean, '=') {
+            fail StoreError.Query { op: "query_readonly_json", message: "mutating PRAGMA is not allowed" }
+        }
+        if has_unquoted_byte(clean, '(') {
+            let after_pragma = strip_leading_sql_comments(clean[6..clean.len()].clone())
+            let pname = first_sql_word(after_pragma)
+            let allowed = pname == "table_info"
+                || pname == "table_xinfo"
+                || pname == "index_list"
+                || pname == "index_info"
+                || pname == "foreign_key_list"
+            if !allowed {
+                fail StoreError.Query { op: "query_readonly_json", message: "mutating or non-allowlisted parenthesized PRAGMA is not allowed" }
+            }
+        }
+        return clean
+    }
+    fail StoreError.Query {
+        op: "query_readonly_json",
+        message: "only SELECT and read-only PRAGMA statements are allowed",
+    }
+}
+
+priv fn strip_leading_sql_comments(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len
+    let at: u64 = 0
+    while at < n {
+        if b[at] <= ' ' {
+            at += 1
+            continue
+        }
+        if at + 1 < n && b[at] == '-' && b[at + 1] == '-' {
+            at += 2
+            while at < n && b[at] != '\n' { at += 1 }
+            continue
+        }
+        if at + 1 < n && b[at] == '/' && b[at + 1] == '*' {
+            at += 2
+            while at + 1 < n && !(b[at] == '*' && b[at + 1] == '/') { at += 1 }
+            if at + 1 < n { at += 2 } else { at = n }
+            continue
+        }
+        break
+    }
+    s[at..n].clone()
+}
+
+priv fn first_sql_word(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len
+    let at: u64 = 0
+    while at < n && ((b[at] >= 'a' && b[at] <= 'z') || (b[at] >= 'A' && b[at] <= 'Z') || b[at] == '_') {
+        at += 1
+    }
+    std.text.ascii_lower_str(s[0..at].clone())
+}
+
+priv fn has_unquoted_semicolon(s: str) -> bool {
+    has_unquoted_byte(s, ';')
+}
+
+priv fn has_unquoted_byte(s: str, target: u8) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let ch = b[i]
+        if in_single {
+            if ch == '\'' { in_single = false }
+            i += 1
+        } else if in_double {
+            if ch == '"' { in_double = false }
+            i += 1
+        } else {
+            if i + 1 < n && ch == '-' && b[i + 1] == '-' {
+                i += 2
+                while i < n && b[i] != '\n' { i += 1 }
+            } else if i + 1 < n && ch == '/' && b[i + 1] == '*' {
+                i += 2
+                while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+                if i + 1 < n { i += 2 } else { i = n }
+            } else if ch == '\'' {
+                in_single = true
+                i += 1
+            } else if ch == '"' {
+                in_double = true
+                i += 1
+            } else if ch == target {
+                return true
+            } else {
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn push_val_json(mut out: std.bytes.Bytes, v: bsqlite.OwnedVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Int(i) => out.push_i64(i),
+        .Real(f) => {
+            if f != f || (f - f) != 0.0 { out.push_str("null") } else { out.push_str("$f") }
+        }
+        .Text(bytes) => {
+            if (try std.bytes.to_str(bytes.view_of())).ok() is .Some(text) {
+                out.push_str(std.json.encode<str>(text))
+            } else {
+                out.push_str(std.json.encode<str>(hex_encode(bytes.view_of())))
+            }
+        }
+        .Blob(bytes) => {
+            out.push_str(std.json.encode<str>(hex_encode(bytes.view_of())))
+        }
+    }
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for b in bytes {
+        let v = b.to_u64()
+        out.push_byte(hex[v >> 4])
+        out.push_byte(hex[v & 15])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---- kv_meta & stats ----
+
+pub fn get_kv(mut s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = run_query(mut s, "get_kv", "SELECT value FROM kv_meta WHERE key = ?1", [bsqlite.OwnedVal.text(key)])?
+    cell_opt_str(rs, 0, 0)
+}
+
+pub fn set_kv(mut s: Store, key: str, value: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let _ = run_exec(
+        mut s,
+        "set_kv",
+        "INSERT INTO kv_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)],
+    )?
+}
+
+/// Returns row counts as `(items, entities, edges, content_items)`.
+pub fn counts(mut s: Store) -> (u64, u64, u64, u64) needs { std.sys.Fs } fails { StoreError } {
+    let items = cell_u64(run_query(mut s, "counts", "SELECT count(*) FROM items", [])?, 0, 0)
+    let entities = cell_u64(run_query(mut s, "counts", "SELECT count(*) FROM entities", [])?, 0, 0)
+    let edges = cell_u64(run_query(mut s, "counts", "SELECT count(*) FROM edges", [])?, 0, 0)
+    let content = cell_u64(run_query(mut s, "counts", "SELECT count(*) FROM content_items", [])?, 0, 0)
+    (items, entities, edges, content)
+}
+
+/// Returns the number of rows indexed in `items_fts`.
+pub fn fts_count(mut s: Store) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    cell_u64(run_query(mut s, "fts_count", "SELECT count(*) FROM items_fts", [])?, 0, 0)
+}

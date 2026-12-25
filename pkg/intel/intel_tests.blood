@@ -1,0 +1,472 @@
+namespace sieve.intel
+
+priv fn mk_entity(
+    handle: str,
+    tag: str,
+    is_native: bool,
+    is_vip: bool,
+    is_official: bool,
+    partner_status: str,
+    followers: u64,
+) -> sieve.model.Entity {
+    sieve.model.Entity {
+        handle: handle.clone(),
+        name: handle.clone(),
+        tags: [tag.clone()],
+        entity_type: "project",
+        is_native,
+        is_vip,
+        is_official,
+        partner_status: partner_status.clone(),
+        followers,
+        median_views: 0u64,
+        median_likes: 0u64,
+        notes: "",
+        updated_at_ns: 1_000_000_000i64,
+    }
+}
+
+priv fn mk_edge(src: str, dst: str, tag: str, weight: u32, item_id: str) -> sieve.model.Edge {
+    sieve.model.Edge {
+        src_handle: src.clone(),
+        dst_handle: dst.clone(),
+        kind: "quote",
+        weight,
+        item_id: item_id.clone(),
+        tags: [tag.clone()],
+        created_at_epoch: 1_700_000_000i64,
+    }
+}
+
+priv fn mk_item(
+    id: str,
+    tag: str,
+    author: str,
+    text: str,
+    url: str,
+    quoted_id: Option<str>,
+    likes: u64,
+    retweets: u64,
+    created_at_epoch: i64,
+) -> sieve.model.Item {
+    sieve.model.Item {
+        id: id.clone(),
+        source_name: "src_a",
+        kind: "post",
+        tags: [tag.clone()],
+        author_handle: author.clone(),
+        author_name: author.clone(),
+        title: "",
+        text: text.clone(),
+        url: url.clone(),
+        quoted_id: quoted_id.clone(),
+        retweeted_id: .None,
+        in_reply_to_id: .None,
+        likes,
+        retweets,
+        quotes: 0u64,
+        replies: 0u64,
+        views: likes * 10u64,
+        created_at_epoch,
+        ingested_at_ns: created_at_epoch * 1_000_000_000i64,
+        raw_json: "{}",
+    }
+}
+
+priv fn find_rank_score(ranks: [sieve.model.GraphRank], handle: str) -> Option<u64> {
+    let want: str = normalize_handle(handle)
+    for i in 0u64..ranks.len() {
+        if normalize_handle(ranks[i].handle) == want {
+            return .Some(ranks[i].score_bps)
+        }
+    }
+    .None
+}
+
+test "compute_graph_report seeded propagation hops discovery and debates" {
+    let entities: Vec<sieve.model.Entity> = [
+        mk_entity("vip_a", "eco", true, true, false, "none", 50_000u64),
+        mk_entity("proj_1", "eco", true, false, false, "active", 10_000u64),
+        mk_entity("debater_x", "eco", true, false, false, "none", 5_000u64),
+        mk_entity("debater_y", "eco", true, false, false, "none", 5_000u64),
+    ]
+    let edges: Vec<sieve.model.Edge> = [
+        mk_edge("vip_a", "proj_1", "eco", 3u32, "it1"),
+        mk_edge("vip_a", "stealth_new", "eco", 2u32, "it2"),
+        mk_edge("proj_1", "hop2_target", "eco", 2u32, "it3"),
+        mk_edge("debater_x", "debater_y", "eco", 1u32, "it4"),
+        mk_edge("debater_y", "debater_x", "eco", 1u32, "it5"),
+        mk_edge("spammer", "spammer", "eco", 100u32, "it_self"),
+        mk_edge("spammer", "debater_x", "eco", 1u32, "it_out"),
+    ]
+    let report: sieve.model.GraphReport = compute_graph_report(
+        "eco",
+        24u64,
+        edges.view_of(),
+        entities.view_of(),
+    )?
+
+    assert report.nodes == 7u64
+    assert report.edges == 6u64
+
+    let proj_score: u64 = find_rank_score(report.top_ranked.view_of(), "proj_1") ?? 0u64
+    let spam_score: u64 = find_rank_score(report.top_ranked.view_of(), "spammer") ?? 99_999u64
+    assert proj_score > spam_score
+    assert spam_score == 0u64
+
+    // stealth_new is unknown and quoted by a VIP -> appears in discovered_new and hop1_alpha
+    let found_discovered: bool = false
+    for i in 0u64..report.discovered_new.len() {
+        if report.discovered_new[i].handle == "stealth_new" {
+            found_discovered = true
+        }
+    }
+    assert found_discovered
+
+    let found_hop1: bool = false
+    for i in 0u64..report.hop1_alpha.len() {
+        if report.hop1_alpha[i].handle == "proj_1" {
+            found_hop1 = true
+        }
+    }
+    assert found_hop1
+
+    let found_hop2: bool = false
+    for i in 0u64..report.hop2_alpha.len() {
+        if report.hop2_alpha[i].handle == "hop2_target" {
+            found_hop2 = true
+        }
+    }
+    assert found_hop2
+
+    // debater_x <-> debater_y forms a 2-node SCC debate cluster
+    assert report.debates.len() == 1u64
+    assert report.debates[0u64].handles.len() == 2u64
+    assert report.debates[0u64].edge_count == 2u64
+}
+
+test "compute_trend_report tracks unique authors via HLL and breakouts via KLL" {
+    let items: Vec<sieve.model.Item> = []
+    // 1 spammer repeats $$SPAM 50 times -> unique_authors must be 1
+    for i in 0u64..50u64 {
+        items.push(mk_item("spam_$i", "eco", "one_spammer", "buy $$SPAM #noise", "", .None, 2u64, 0u64, 1_700_000_000i64))
+    }
+    // 6 distinct authors mention $$ALPHA
+    for i in 0u64..6u64 {
+        let likes: u64 = if i == 5u64 { 5_000u64 } else { 20u64 }
+        items.push(mk_item("alpha_$i", "eco", "author_$i", "watching $$ALPHA with @builder #launch", "", .None, likes, 10u64, 1_700_000_100i64))
+    }
+
+    let report: sieve.model.TrendReport = compute_trend_report("eco", 24u64, items.view_of())
+    assert report.total_items == 56u64
+    assert report.p95_engagement >= report.p90_engagement
+    assert report.p90_engagement >= report.p50_engagement
+
+    let spam_authors: u64 = 0u64
+    let spam_count: u64 = 0u64
+    let alpha_authors: u64 = 0u64
+    for i in 0u64..report.terms.len() {
+        let t: sieve.model.TrendTerm = report.terms[i].clone()
+        if t.term == "$$SPAM" {
+            spam_authors = t.unique_authors
+            spam_count = t.count
+        }
+        if t.term == "$$ALPHA" {
+            alpha_authors = t.unique_authors
+        }
+    }
+    assert spam_count >= 50u64
+    assert spam_authors == 1u64
+    assert alpha_authors >= 5u64
+
+    // alpha_5 has huge engagement -> must be flagged as a breakout item
+    assert report.breakout_item_ids.contains("alpha_5")
+}
+
+test "cohort_overlap uses roaring64 intersection" {
+    let a: Vec<str> = ["@Alice", "bob", "Charlie", "delta"]
+    let b: Vec<str> = ["BOB", "@charlie", "echo"]
+    let overlap: Vec<str> = cohort_overlap(a.view_of(), b.view_of())
+    assert overlap.len() == 2u64
+    assert overlap[0u64] == "bob"
+    assert overlap[1u64] == "charlie"
+}
+
+test "cluster_stories groups quotes and URLs and ranks by engagement plus vip boost" {
+    let entities: Vec<sieve.model.Entity> = [
+        mk_entity("vip_voice", "eco", true, true, false, "none", 100_000u64),
+        mk_entity("partner_co", "eco", true, false, false, "active", 20_000u64),
+    ]
+    let items: Vec<sieve.model.Item> = [
+        mk_item("p1", "eco", "partner_co", "big launch", "https://example.org/launch", .None, 100u64, 10u64, 1_700_000_000i64),
+        mk_item("p2", "eco", "vip_voice", "quoting big launch", "", .Some("p1"), 50u64, 5u64, 1_700_000_050i64),
+        mk_item("p3", "eco", "random_user", "unrelated high likes", "https://example.org/other", .None, 200u64, 0u64, 1_700_000_060i64),
+    ]
+    let clusters: Vec<sieve.model.StoryCluster> = cluster_stories(items.view_of(), entities.view_of())
+    assert clusters.len() == 2u64
+    // Cluster (p1 + p2) has engagement 195 + vip_mentions(1)*500 = 695 > 200
+    assert clusters[0u64].cluster_id == 1u64
+    assert clusters[0u64].item_ids.len() == 2u64
+    assert clusters[0u64].vip_mentions == 1u64
+    assert clusters[0u64].has_active_partner
+}
+
+test "generate_brief excludes covered items and enforces hard entity gates" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let now_epoch: i64 = 1_700_010_000i64
+        let now_ns: i64 = now_epoch * 1_000_000_000i64
+
+        let entities: Vec<sieve.model.Entity> = [
+            mk_entity("vip_seed", "eco", true, true, false, "none", 100_000u64),
+            mk_entity("good_proj", "eco", true, false, false, "none", 5_000u64),
+            mk_entity("bad_blacklisted", "eco", true, false, false, "blacklist", 50_000u64),
+            mk_entity("cooldown_proj", "eco", true, false, false, "none", 50_000u64),
+            mk_entity("non_native_proj", "eco", false, false, false, "none", 50_000u64),
+            mk_entity("tiny_proj", "eco", true, false, false, "none", 100u64),
+        ]
+        sieve.store.upsert_entities_batch(mut store, entities.view_of())?
+
+        let items: Vec<sieve.model.Item> = [
+            mk_item("covered_1", "eco", "good_proj", "already covered story", "", .None, 500u64, 50u64, now_epoch - 3600i64),
+            mk_item("fresh_1", "eco", "good_proj", "brand new story $$NEW", "", .None, 200u64, 20u64, now_epoch - 1800i64),
+        ]
+        let _ = sieve.store.upsert_items_batch(mut store, items.view_of())?
+
+        let edges: Vec<sieve.model.Edge> = [
+            mk_edge("vip_seed", "good_proj", "eco", 3u32, "fresh_1"),
+            mk_edge("vip_seed", "bad_blacklisted", "eco", 10u32, "fresh_1"),
+            mk_edge("vip_seed", "cooldown_proj", "eco", 10u32, "fresh_1"),
+            mk_edge("vip_seed", "non_native_proj", "eco", 10u32, "fresh_1"),
+            mk_edge("vip_seed", "tiny_proj", "eco", 10u32, "fresh_1"),
+        ]
+        sieve.store.upsert_edges_batch(mut store, edges.view_of())?
+
+        let published: sieve.model.ContentItem = sieve.model.ContentItem {
+            id: "recap_prev",
+            page: "main_page",
+            series: "daily",
+            status: "published",
+            title: "Yesterday",
+            body: "Body",
+            published_url: .Some("https://example.org/prev"),
+            covered_item_ids: ["covered_1"],
+            covered_handles: ["cooldown_proj"],
+            created_at_ns: now_ns - 86_400_000_000_000i64,
+            updated_at_ns: now_ns - 86_400_000_000_000i64,
+        }
+        sieve.store.save_content(mut store, published)?
+
+        let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+        cfg.pages.push(sieve.config.PageConfig {
+            name: "main_page",
+            handle: "page_handle",
+            tag: "eco",
+            recap_window_hours: 24u64,
+            bullet: "-",
+            min_followers: 1_000u64,
+            spotlight_cooldown_days: 7u64,
+            rules_file: .None,
+            template_dir: .None,
+        })
+
+        let brief: sieve.model.BriefReport = generate_brief(
+            mut store,
+            cfg,
+            "main_page",
+            "daily",
+            .None,
+            now_ns,
+        )?
+
+        assert brief.excluded_already_covered == 1u64
+        assert brief.clusters.len() == 1u64
+        assert brief.clusters[0u64].lead_item_id == "fresh_1"
+
+        for i in 0u64..brief.candidates.len() {
+            let h: str = brief.candidates[i].handle.clone()
+            assert h != "bad_blacklisted"
+            assert h != "cooldown_proj"
+            assert h != "non_native_proj"
+            assert h != "tiny_proj"
+        }
+        let has_good: bool = false
+        for i in 0u64..brief.candidates.len() {
+            if brief.candidates[i].handle == "good_proj" {
+                has_good = true
+            }
+        }
+        assert has_good
+    }
+}
+
+test "property: self-spam with 0 incoming edges never outranks VIP-quoted project" {
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 40u64, name: "spam_vs_vip" }) { mut t =>
+        let spam_self_loops: u64 = t.uint_span(1u64, 15u64)
+        let spam_out_edges: u64 = t.uint_span(0u64, 8u64)
+        let vip_weight: u32 = t.uint_span(1u64, 10u64).to_u32()
+
+        let entities: Vec<sieve.model.Entity> = [
+            mk_entity("vip_root", "eco", true, true, false, "none", 50_000u64),
+            mk_entity("quoted_proj", "eco", true, false, false, "none", 5_000u64),
+        ]
+        let edges: Vec<sieve.model.Edge> = [
+            mk_edge("vip_root", "quoted_proj", "eco", vip_weight, "vip_edge"),
+        ]
+        for i in 0u64..spam_self_loops {
+            edges.push(mk_edge("self_spammer", "self_spammer", "eco", 50u32, "self_$i"))
+        }
+        for i in 0u64..spam_out_edges {
+            edges.push(mk_edge("self_spammer", "other_$i", "eco", 50u32, "out_$i"))
+        }
+
+        let res: Result<sieve.model.GraphReport, IntelError> = try compute_graph_report(
+            "eco",
+            24u64,
+            edges.view_of(),
+            entities.view_of(),
+        )
+        let .Ok(report) = res else { return false }
+        let proj_bps: u64 = find_rank_score(report.top_ranked.view_of(), "quoted_proj") ?? 0u64
+        let spam_bps: u64 = find_rank_score(report.top_ranked.view_of(), "self_spammer") ?? 0u64
+        proj_bps > spam_bps && spam_bps == 0u64
+    }
+}
+
+test "property: blacklisted and cooldown entities never appear in brief candidates" {
+    verify.property(verify.TrialOptions { seed: 202u64, trials: 40u64, name: "brief_entity_gates" }) { mut t =>
+        let min_f: u64 = t.uint_span(100u64, 10_000u64)
+        let bl_followers: u64 = t.uint_span(min_f, min_f + 100_000u64)
+        let cd_followers: u64 = t.uint_span(min_f, min_f + 100_000u64)
+        let ok_followers: u64 = t.uint_span(min_f, min_f + 100_000u64)
+
+        let entities: Vec<sieve.model.Entity> = [
+            mk_entity("blacklisted_x", "eco", true, true, false, "blacklisted", bl_followers),
+            mk_entity("cooldown_y", "eco", true, false, false, "none", cd_followers),
+            mk_entity("eligible_z", "eco", true, false, false, "none", ok_followers),
+        ]
+        let ranked: Vec<sieve.model.GraphRank> = [
+            sieve.model.GraphRank {
+                handle: "blacklisted_x",
+                score_bps: 9000u64,
+                in_degree: 20u64,
+                vip_in_degree: 5u64,
+                hop_distance: .Some(1u32),
+                is_known: true,
+                entity_type: "project",
+                partner_status: "blacklisted",
+                followers: bl_followers,
+            },
+            sieve.model.GraphRank {
+                handle: "cooldown_y",
+                score_bps: 8000u64,
+                in_degree: 15u64,
+                vip_in_degree: 4u64,
+                hop_distance: .Some(1u32),
+                is_known: true,
+                entity_type: "project",
+                partner_status: "none",
+                followers: cd_followers,
+            },
+            sieve.model.GraphRank {
+                handle: "eligible_z",
+                score_bps: 1000u64,
+                in_degree: 2u64,
+                vip_in_degree: 1u64,
+                hop_distance: .Some(1u32),
+                is_known: true,
+                entity_type: "project",
+                partner_status: "none",
+                followers: ok_followers,
+            },
+        ]
+        let page: sieve.config.PageConfig = sieve.config.PageConfig {
+            name: "p",
+            handle: "page_self",
+            tag: "eco",
+            recap_window_hours: 24u64,
+            bullet: "-",
+            min_followers: min_f,
+            spotlight_cooldown_days: 7u64,
+            rules_file: .None,
+            template_dir: .None,
+        }
+        let cooldowns: Vec<str> = ["cooldown_y"]
+        let cands: Vec<sieve.model.GraphRank> = filter_brief_candidates(
+            ranked.view_of(),
+            entities.view_of(),
+            page,
+            cooldowns.view_of(),
+        )
+        let ok: bool = true
+        let saw_eligible: bool = false
+        for i in 0u64..cands.len() {
+            if cands[i].handle == "blacklisted_x" || cands[i].handle == "cooldown_y" {
+                ok = false
+            }
+            if cands[i].handle == "eligible_z" {
+                saw_eligible = true
+            }
+        }
+        ok && saw_eligible
+    }
+}
+
+test "property: covered items are always excluded from brief clusters" {
+    verify.property(verify.TrialOptions { seed: 303u64, trials: 40u64, name: "covered_items_excluded" }) { mut t =>
+        let covered_count: u64 = t.uint_span(1u64, 8u64)
+        let fresh_count: u64 = t.uint_span(1u64, 8u64)
+        let now_epoch: i64 = 1_700_020_000i64
+
+        let items: Vec<sieve.model.Item> = []
+        let covered_ids: Vec<str> = []
+        for i in 0u64..covered_count {
+            let cid: str = "cov_$i"
+            covered_ids.push(cid.clone())
+            items.push(mk_item(cid, "eco", "auth_c", "covered $i", "", .None, 999u64, 99u64, now_epoch - 100i64))
+        }
+        for i in 0u64..fresh_count {
+            items.push(mk_item("fresh_$i", "eco", "auth_f", "fresh $i", "", .None, 10u64, 1u64, now_epoch - 100i64))
+        }
+
+        let (fresh_items, excluded): (Vec<sieve.model.Item>, u64) =
+            filter_uncovered_items(items.view_of(), covered_ids.view_of())
+        if excluded != covered_count || fresh_items.len() != fresh_count {
+            return false
+        }
+        let clusters: Vec<sieve.model.StoryCluster> = cluster_stories(fresh_items.view_of(), [])
+        for ci in 0u64..clusters.len() {
+            for ii in 0u64..clusters[ci].item_ids.len() {
+                if covered_ids.contains(clusters[ci].item_ids[ii]) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}
+
+test "blacklisted VIP entity is not seeded as a VIP in build_attention_graph" {
+    let entities: Vec<sieve.model.Entity> = [
+        mk_entity("bad_vip", "eco", true, true, false, "blacklisted", 100_000u64),
+        mk_entity("target_p", "eco", true, false, false, "none", 5_000u64),
+    ]
+    let edges: Vec<sieve.model.Edge> = [
+        mk_edge("bad_vip", "target_p", "eco", 6u32, "i1"),
+    ]
+    let report: sieve.model.GraphReport = compute_graph_report(
+        "eco",
+        24u64,
+        edges.view_of(),
+        entities.view_of(),
+    )?
+    let saw_target: bool = false
+    for i in 0u64..report.top_ranked.len() {
+        if report.top_ranked[i].handle == "target_p" {
+            assert report.top_ranked[i].vip_in_degree == 0u64
+            saw_target = true
+        }
+    }
+    assert saw_target
+}

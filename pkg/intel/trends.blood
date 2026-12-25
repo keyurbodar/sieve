@@ -1,0 +1,272 @@
+namespace sieve.intel
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum_or_underscore(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn extract_terms_into(text: str, mut out: Vec<str>) {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        let prev_ok: bool = if i == 0u64 {
+            true
+        } else {
+            !is_ascii_alnum_or_underscore(text.byte(i - 1u64))
+        }
+        if prev_ok && (b == 36u8 || b == 64u8 || b == 35u8) {
+            let start: u64 = i + 1u64
+            let end: u64 = start
+            if b == 36u8 {
+                if start < n && is_ascii_alpha(text.byte(start)) {
+                    while end < n && (is_ascii_alpha(text.byte(end)) || (text.byte(end) >= 48u8 && text.byte(end) <= 57u8)) {
+                        end += 1u64
+                    }
+                    let token_len: u64 = end - start
+                    if token_len >= 2u64 && token_len <= 12u64 {
+                        out.push(ascii_upper(text[i..end].clone()))
+                    }
+                }
+            } else {
+                while end < n && is_ascii_alnum_or_underscore(text.byte(end)) {
+                    end += 1u64
+                }
+                let token_len: u64 = end - start
+                if token_len >= 1u64 && token_len <= 40u64 {
+                    out.push(ascii_lower(text[i..end].clone()))
+                }
+            }
+            if end > start {
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn cmp_trend_term(a: sieve.model.TrendTerm, b: sieve.model.TrendTerm) -> Ordering {
+    let c1: Ordering = cmp_u64_desc(a.unique_authors, b.unique_authors)
+    if c1 != .Equal {
+        return c1
+    }
+    let c2: Ordering = cmp_u64_desc(a.count, b.count)
+    if c2 != .Equal {
+        return c2
+    }
+    cmp_str_asc(a.term, b.term)
+}
+
+priv struct BreakoutEntry {
+    id: str
+    engagement: u64
+}
+
+priv fn cmp_breakout(a: BreakoutEntry, b: BreakoutEntry) -> Ordering {
+    let c1: Ordering = cmp_u64_desc(a.engagement, b.engagement)
+    if c1 != .Equal {
+        return c1
+    }
+    cmp_str_asc(a.id, b.id)
+}
+
+pub fn compute_trend_report(
+    tag: str,
+    window_hours: u64,
+    items: [sieve.model.Item],
+) -> sieve.model.TrendReport {
+    let filtered: Vec<sieve.model.Item> = []
+    for i in 0u64..items.len() {
+        if has_tag(items[i].tags.view_of(), tag) {
+            filtered.push(items[i].clone())
+        }
+    }
+
+    let total_items: u64 = filtered.len()
+    if total_items == 0u64 {
+        return sieve.model.TrendReport {
+            tag: tag.clone(),
+            window_hours,
+            total_items: 0u64,
+            p50_engagement: 0u64,
+            p90_engagement: 0u64,
+            p95_engagement: 0u64,
+            terms: [],
+            breakout_item_ids: [],
+        }
+    }
+
+    let cm_res: Result<sketch.CountMin, sketch.Error> = try sketch.CountMin.with_dimensions(2048u64, 4u64, 42u64)
+    let .Ok(cm) = cm_res else {
+        return sieve.model.TrendReport {
+            tag: tag.clone(),
+            window_hours,
+            total_items,
+            p50_engagement: 0u64,
+            p90_engagement: 0u64,
+            p95_engagement: 0u64,
+            terms: [],
+            breakout_item_ids: [],
+        }
+    }
+
+    let kll_res: Result<sketch.Kll, sketch.Error> = try sketch.Kll.new(200u16, 42u64)
+    let .Ok(kll) = kll_res else {
+        return sieve.model.TrendReport {
+            tag: tag.clone(),
+            window_hours,
+            total_items,
+            p50_engagement: 0u64,
+            p90_engagement: 0u64,
+            p95_engagement: 0u64,
+            terms: [],
+            breakout_item_ids: [],
+        }
+    }
+
+    let hlls: Map<str, sketch.HyperLogLog> = Map.new<str, sketch.HyperLogLog>()
+    let samples: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let item_terms: Vec<str> = []
+
+    for i in 0u64..total_items {
+        let item: sieve.model.Item = filtered[i].clone()
+        let eng: u64 = item_engagement(item)
+        let _ = try kll.add(eng.to_f64())
+
+        let author_key: str = normalize_handle(item.author_handle)
+        let author_id: str = if author_key.is_empty() { item.id.clone() } else { author_key }
+
+        item_terms.clear()
+        extract_terms_into(item.title, mut item_terms)
+        extract_terms_into(item.text, mut item_terms)
+
+        for ti in 0u64..item_terms.len() {
+            let term: str = item_terms[ti].clone()
+            cm.add_conservative_bytes(term, 1u64)
+
+            if hlls.remove(term) is .Some(hll) {
+                hll.add_bytes(author_id)
+                hlls.insert(term.clone(), move hll)
+            } else {
+                let hll_res: Result<sketch.HyperLogLog, sketch.Error> = try sketch.HyperLogLog.new(10u8, 42u64)
+                if hll_res is .Ok(hll) {
+                    hll.add_bytes(author_id)
+                    hlls.insert(term.clone(), move hll)
+                }
+            }
+
+            if samples.remove(term) is .Some(svec) {
+                if svec.len() < 5u64 && !svec.contains(item.id) {
+                    svec.push(item.id.clone())
+                }
+                samples.insert(move term, move svec)
+            } else {
+                let svec: Vec<str> = [item.id.clone()]
+                samples.insert(move term, move svec)
+            }
+        }
+    }
+
+    let view: sketch.KllView = kll.sorted_view()
+    let p50: u64 = ((try view.quantile(0.50)).ok() ?? 0.0).to_u64()
+    let p90: u64 = ((try view.quantile(0.90)).ok() ?? 0.0).to_u64()
+    let p95: u64 = ((try view.quantile(0.95)).ok() ?? 0.0).to_u64()
+
+    let breakouts: Vec<BreakoutEntry> = []
+    for i in 0u64..total_items {
+        let eng: u64 = item_engagement(filtered[i])
+        if eng > p90 {
+            breakouts.push(BreakoutEntry { id: filtered[i].id.clone(), engagement: eng })
+        }
+    }
+    breakouts.sort_by { a, b => cmp_breakout(a, b) }
+    let breakout_item_ids: Vec<str> = Vec.with_capacity<str>(breakouts.len())
+    for i in 0u64..breakouts.len() {
+        breakout_item_ids.push(breakouts[i].id.clone())
+    }
+
+    let terms: Vec<sieve.model.TrendTerm> = []
+    let keys: [str] = hlls.keys_view()
+    for i in 0u64..keys.len() {
+        let term: str = keys[i].clone()
+        let count: u64 = cm.estimate_bytes(term)
+        let unique_authors: u64 = if hlls.get_view(term) is .Some(hll) {
+            let est: f64 = hll.estimate()
+            if est < 1.0 { 1u64 } else { (est + 0.5).to_u64() }
+        } else {
+            1u64
+        }
+        let sample_ids: Vec<str> = samples.get_cloned(term) ?? []
+        terms.push(sieve.model.TrendTerm {
+            term,
+            count,
+            unique_authors,
+            sample_item_ids: sample_ids,
+        })
+    }
+    terms.sort_by { a, b => cmp_trend_term(a, b) }
+
+    sieve.model.TrendReport {
+        tag: tag.clone(),
+        window_hours,
+        total_items,
+        p50_engagement: p50,
+        p90_engagement: p90,
+        p95_engagement: p95,
+        terms,
+        breakout_item_ids,
+    }
+}
+
+pub fn analyze_trends(
+    mut store: sieve.store.Store,
+    tag: str,
+    window_hours: u64,
+    now_epoch: i64,
+) -> sieve.model.TrendReport needs { std.sys.Fs } fails { IntelError } {
+    let since_epoch: i64 = now_epoch - (window_hours.to_i64() * 3600i64)
+    let items: Vec<sieve.model.Item> = match try sieve.store.list_items_window(mut store, tag, since_epoch, 5000u64) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    compute_trend_report(tag, window_hours, items.view_of())
+}
+
+pub fn cohort_overlap(handles_a: [str], handles_b: [str]) -> Vec<str> {
+    let seed: u64 = 0x51e7eu64
+    let bm_a: bitmap.Roaring64 = bitmap.Roaring64.new()
+    let bm_b: bitmap.Roaring64 = bitmap.Roaring64.new()
+    let set_a: Set<str> = Set.new<str>()
+    let set_b: Set<str> = Set.new<str>()
+
+    for i in 0u64..handles_a.len() {
+        let h: str = normalize_handle(handles_a[i])
+        if !h.is_empty() {
+            let _ = bm_a.insert(sketch.hash64_bytes(h, seed))
+            let _ = set_a.insert(move h)
+        }
+    }
+    for i in 0u64..handles_b.len() {
+        let h: str = normalize_handle(handles_b[i])
+        if !h.is_empty() {
+            let _ = bm_b.insert(sketch.hash64_bytes(h, seed))
+            let _ = set_b.insert(move h)
+        }
+    }
+
+    let inter: bitmap.Roaring64 = bitmap.Roaring64.intersection(bm_a, bm_b)
+    let out: Vec<str> = []
+    let a_items: [str] = set_a.items_view()
+    for i in 0u64..a_items.len() {
+        let h: str = a_items[i].clone()
+        if inter.contains(sketch.hash64_bytes(h, seed)) && set_b.contains(h) {
+            out.push(move h)
+        }
+    }
+    out.sort_by { a, b => cmp_str_asc(a, b) }
+    out
+}

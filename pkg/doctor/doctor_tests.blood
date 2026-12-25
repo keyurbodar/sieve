@@ -1,0 +1,207 @@
+namespace sieve.doctor
+
+priv fn find_check(report: sieve.model.DoctorReport, name: str) -> Option<sieve.model.DoctorCheck> {
+    for i in 0u64..report.checks.len() {
+        if report.checks.get_cloned(i) is .Some(c) {
+            if c.name == name {
+                return .Some(c)
+            }
+        }
+    }
+    .None
+}
+
+priv fn base_cfg() -> sieve.config.SieveConfig {
+    let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+    cfg.lint_rules_file = .None
+    cfg.pages = []
+    cfg.sources = []
+    cfg
+}
+
+test "run_doctor runs all 7 checks and passes on clean store and config" {
+    provide { std.sys.Host } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = base_cfg()
+        let report: sieve.model.DoctorReport = run_doctor(mut store, cfg, 1_800_000_000_000_000_000i64)
+        assert report.checks.len() == 7u64
+        assert report.ok == true
+        assert report.items_count == 0u64
+        if find_check(report, "db_counts") is .Some(c) {
+            assert c.status == "ok"
+        } else {
+            assert false
+        }
+        if find_check(report, "fts_parity") is .Some(c) {
+            assert c.status == "ok"
+        } else {
+            assert false
+        }
+        if find_check(report, "config_uniqueness") is .Some(c) {
+            assert c.status == "ok"
+        } else {
+            assert false
+        }
+        if find_check(report, "cookies_file") is .Some(c) {
+            assert c.status == "ok"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_doctor detects duplicate names and invalid cron in config_uniqueness" {
+    provide { std.sys.Host } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = base_cfg()
+        cfg.pages.push(sieve.config.PageConfig {
+            name: "main",
+            handle: "main_page",
+            tag: "eco",
+            recap_window_hours: 48u64,
+            bullet: "-",
+            min_followers: 100u64,
+            spotlight_cooldown_days: 30u64,
+            rules_file: .None,
+            template_dir: .None,
+        })
+        cfg.pages.push(sieve.config.PageConfig {
+            name: "main",
+            handle: "main_page_2",
+            tag: "eco",
+            recap_window_hours: 48u64,
+            bullet: "-",
+            min_followers: 100u64,
+            spotlight_cooldown_days: 30u64,
+            rules_file: .None,
+            template_dir: .None,
+        })
+        cfg.sources.push(sieve.config.SourceConfig {
+            name: "feed_a",
+            kind: "rss",
+            target: "https://example.org/rss.xml",
+            cron: "not a cron",
+            tags: ["eco"],
+            weight: 1u32,
+            limit: 20u64,
+            headers: [],
+            on_ingest: .None,
+            enabled: true,
+        })
+        let report: sieve.model.DoctorReport = run_doctor(mut store, cfg, 1_800_000_000_000_000_000i64)
+        assert report.ok == false
+        if find_check(report, "config_uniqueness") is .Some(c) {
+            assert c.status == "fail"
+            assert c.detail.contains("duplicate page")
+            assert c.detail.contains("invalid cron")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_doctor flags missing external files and missing cookies for X sources" {
+    provide { std.sys.Host } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = base_cfg()
+        cfg.lint_rules_file = .Some("/nonexistent/sieve/lint_rules.toml")
+        cfg.leech.bin = "/nonexistent/sieve/leech-bin"
+        cfg.leech.cookies_path = "/nonexistent/sieve/cookies.json"
+        cfg.sources.push(sieve.config.SourceConfig {
+            name: "x_feed",
+            kind: "x_list",
+            target: "12345",
+            cron: "*/30 * * * *",
+            tags: ["eco"],
+            weight: 2u32,
+            limit: 50u64,
+            headers: [],
+            on_ingest: .Some("/nonexistent/sieve/hook.lua"),
+            enabled: true,
+        })
+        let report: sieve.model.DoctorReport = run_doctor(mut store, cfg, 1_800_000_000_000_000_000i64)
+        assert report.ok == false
+        if find_check(report, "external_files") is .Some(c) {
+            assert c.status == "fail"
+            assert c.detail.contains("lint_rules_file")
+            assert c.detail.contains("on_ingest")
+        } else {
+            assert false
+        }
+        if find_check(report, "leech_binary") is .Some(c) {
+            assert c.status == "fail"
+        } else {
+            assert false
+        }
+        if find_check(report, "cookies_file") is .Some(c) {
+            assert c.status == "fail"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_doctor flags failed and overdue source runs in source_freshness" {
+    provide { std.sys.Host } {
+        let store: sieve.store.Store = sieve.store.open_memory()?
+        defer sieve.store.close(move store)
+        let cfg: sieve.config.SieveConfig = base_cfg()
+        cfg.sources.push(sieve.config.SourceConfig {
+            name: "rss_fail",
+            kind: "rss",
+            target: "https://example.org/fail.xml",
+            cron: "0 * * * *",
+            tags: ["eco"],
+            weight: 1u32,
+            limit: 20u64,
+            headers: [],
+            on_ingest: .None,
+            enabled: true,
+        })
+        cfg.sources.push(sieve.config.SourceConfig {
+            name: "rss_stale",
+            kind: "rss",
+            target: "https://example.org/stale.xml",
+            cron: "0 * * * *",
+            tags: ["eco"],
+            weight: 1u32,
+            limit: 20u64,
+            headers: [],
+            on_ingest: .None,
+            enabled: true,
+        })
+
+        let t0: i64 = 1_798_178_400_000_000_000i64
+        sieve.store.record_source_run(mut store, sieve.model.SourceRun {
+            source_name: "rss_fail",
+            started_at_ns: t0,
+            finished_at_ns: t0 + 1_000_000i64,
+            ok: false,
+            items_added: 0u64,
+            error_message: "http 503",
+        })?
+        sieve.store.record_source_run(mut store, sieve.model.SourceRun {
+            source_name: "rss_stale",
+            started_at_ns: t0,
+            finished_at_ns: t0 + 1_000_000i64,
+            ok: true,
+            items_added: 5u64,
+            error_message: "",
+        })?
+
+        // 2 hours later -> rss_stale is overdue past its hourly cron.
+        let now_ns: i64 = t0 + 7_200_000_000_000i64
+        let report: sieve.model.DoctorReport = run_doctor(mut store, cfg, now_ns)
+        assert report.ok == false
+        if find_check(report, "source_freshness") is .Some(c) {
+            assert c.status == "fail"
+            assert c.detail.contains("rss_fail: last run failed")
+            assert c.detail.contains("rss_stale: overdue")
+        } else {
+            assert false
+        }
+    }
+}

@@ -1,0 +1,54 @@
+// Hosted authentication and loopback checks for the MCP HTTP transport.
+namespace sieve.mcp
+
+/// Whether `addr` (`host:port`) is reachable only from this machine.
+pub fn is_loopback_addr(addr: str) -> bool {
+    addr.starts_with("127.") || addr.starts_with("[::1]:") || addr.starts_with("localhost:")
+}
+
+/// Whether `origin` is a page served from this machine.
+pub fn is_local_origin(origin: str) -> bool {
+    let rest: str = if origin.starts_with("http://") {
+        origin[7..].clone()
+    } else if origin.starts_with("https://") {
+        origin[8..].clone()
+    } else {
+        return false
+    }
+    let hosts: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
+    for i in 0..hosts.len() {
+        if rest == hosts[i] || rest.starts_with("${hosts[i]}:") { return true }
+    }
+    false
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let max_len: u64 = if ab.len > bb.len { ab.len } else { bb.len }
+    let diff: u64 = ab.len ^ bb.len
+    for i in 0u64..max_len {
+        let av: u8 = if i < ab.len { ab[i] } else { 0u8 }
+        let bv: u8 = if i < bb.len { bb[i] } else { 0u8 }
+        diff = diff | (av ^ bv).to_u64()
+    }
+    diff == 0u64
+}
+
+/// Validates Bearer authentication for hosted MCP endpoints.
+///
+/// When `expected_token` is `.Some(tok)` and non-empty, requires exact
+/// `Authorization: Bearer <tok>` using constant-time comparison. When no token
+/// is configured, permits loopback requests only and refuses non-loopback requests.
+pub fn check_bearer_auth(auth_header: str, expected_token: Option<str>, is_loopback: bool) -> bool {
+    match expected_token {
+        .Some(tok) => {
+            if tok.is_empty() {
+                return is_loopback
+            }
+            let expected: str = "Bearer $tok"
+            ct_eq_str(auth_header, expected)
+        },
+        .None => is_loopback,
+    }
+}

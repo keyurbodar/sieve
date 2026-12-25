@@ -1,0 +1,10 @@
+// `sieve.mcp`: Model Context Protocol server surface for Sieve.
+//
+// - `auth.blood`: Bearer token and loopback authentication checks.
+// - `protocol.blood`: MCP protocol constants and the 8-tool catalogue.
+// - `plan.blood`: Pure validation of tool call arguments into typed Actions.
+// - `session.blood`: Pure `jsonrpc.Handler` shared by stdio and HTTP transports.
+// - `format.blood`: Token-efficient Markdown formatters for Sieve reports.
+// - `dispatch.blood`: Executes planned actions against Store + SieveConfig.
+// - `stdio.blood` / `http.blood`: Line-delimited stdio and HTTP/SSE transports.
+namespace sieve.mcp

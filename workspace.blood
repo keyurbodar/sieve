@@ -1,0 +1,20 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "pkg/model",
+        "pkg/config",
+        "pkg/store",
+        "pkg/ingest",
+        "pkg/intel",
+        "pkg/rules",
+        "pkg/doctor",
+        "pkg/mcp",
+        "pkg/cli",
+        "app/sieve",
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

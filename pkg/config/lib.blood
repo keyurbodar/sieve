@@ -1,0 +1,490 @@
+namespace sieve.config
+
+// Generic, 100% config-driven TOML loader for Sieve (`sieve.toml` and `rules.toml`).
+// Zero ecosystem names, URLs, handles, or editorial rules are hardcoded here.
+
+priv const DEFAULT_CONFIG_PATH: str = "~/.config/sieve/sieve.toml"
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io { path: str, message: str },
+    Parse { path: str, message: str },
+    Invalid { path: str, message: str },
+}
+
+@derive(Eq, Show)
+pub struct DbConfig {
+    pub driver: str
+    pub path: str
+    pub postgres_url_env: str
+}
+
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub http_listen: str
+    pub api_token_env: str
+}
+
+@derive(Eq, Show)
+pub struct LeechConfig {
+    pub bin: str
+    pub cookies_path: str
+}
+
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct PageConfig {
+    pub name: str
+    pub handle: str
+    pub tag: str
+    pub recap_window_hours: u64
+    pub bullet: str
+    pub min_followers: u64
+    pub spotlight_cooldown_days: u64
+    pub rules_file: Option<str>
+    pub template_dir: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct SourceConfig {
+    pub name: str
+    pub kind: str
+    pub target: str
+    pub cron: str
+    pub tags: Vec<str>
+    pub weight: u32
+    pub limit: u64
+    pub headers: Vec<HeaderPair>
+    pub on_ingest: Option<str>
+    pub enabled: bool
+}
+
+@derive(Eq, Show)
+pub struct LintRuleEntry {
+    pub name: str
+    pub pattern: str
+    pub severity: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct LintRulesConfig {
+    pub banned_substrings: Vec<str>
+    pub banned_regexes: Vec<LintRuleEntry>
+    pub max_handle_repeats: u64
+    pub forbid_em_dash: bool
+    pub check_blacklist: bool
+}
+
+@derive(Eq, Show)
+pub struct SieveConfig {
+    pub db: DbConfig
+    pub server: ServerConfig
+    pub leech: LeechConfig
+    pub lint_rules_file: Option<str>
+    pub pages: Vec<PageConfig>
+    pub sources: Vec<SourceConfig>
+}
+
+/// Returns the default configuration with zero hardcoded pages or sources.
+pub fn default_config() -> SieveConfig {
+    SieveConfig {
+        db: DbConfig {
+            driver: "sqlite",
+            path: "~/.local/share/sieve/sieve.db",
+            postgres_url_env: "SIEVE_DATABASE_URL",
+        },
+        server: ServerConfig {
+            http_listen: "127.0.0.1:8788",
+            api_token_env: "SIEVE_API_TOKEN",
+        },
+        leech: LeechConfig {
+            bin: "leech",
+            cookies_path: "~/.config/leech/cookies.toml",
+        },
+        lint_rules_file: .None,
+        pages: [],
+        sources: [],
+    }
+}
+
+/// Returns empty default lint rules (all editorial rules are opt-in via config).
+pub fn default_lint_rules() -> LintRulesConfig {
+    LintRulesConfig {
+        banned_substrings: [],
+        banned_regexes: [],
+        max_handle_repeats: 0,
+        forbid_em_dash: false,
+        check_blacklist: true,
+    }
+}
+
+// ---- paths and files ----
+
+/// Replaces a leading `~` or `~/` with `$HOME`. Other paths, and any path when `HOME` is unset,
+/// come back unchanged.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let .Some(home) = std.sys.Env.var("HOME") else { return path.clone() }
+    if home.len() == 0 { return path.clone() }
+    let rest: view str = path[1..path.len()]
+    "$home$rest"
+}
+
+/// Resolves the active config path in order: `explicit` -> `$SIEVE_CONFIG` -> `~/.config/sieve/sieve.toml`.
+pub fn resolve_config_path(explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(p) && p.len() > 0 { return expand_tilde(p) }
+    if std.sys.Env.var("SIEVE_CONFIG") is .Some(p) && p.len() > 0 { return expand_tilde(p) }
+    expand_tilde(DEFAULT_CONFIG_PATH)
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> ConfigError {
+    ConfigError.Io { path: path.clone(), message: "$e" }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail io_error(path, e) }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(path, std.sys.io(kind, at))
+        std.Malformed { .. } => fail ConfigError.Parse { path: path.clone(), message: "not valid UTF-8" }
+    }
+}
+
+/// Returns a content fingerprint for `path` (or `.None` if unreadable) so a daemon can detect edits.
+pub fn config_fingerprint(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(text) = text_opt else { return .None }
+    let h = std.hash.xxh64(text, 0)
+    Option.Some("${text.len()}:$h")
+}
+
+// ---- typed TOML helpers ----
+
+priv struct Section {
+    path: str
+    name: str
+    table: toml.Value
+}
+
+priv fn parse_toml(text: str, path: str) -> toml.Value fails { ConfigError } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError.Parse {
+            path: path.clone(),
+            message: "line $line, column $col: $msg",
+        }
+    }
+}
+
+priv fn invalid_field(s: Section, key: str, want: str) -> ConfigError {
+    let prefix: str = if s.name.len() > 0 { "${s.name}.$key" } else { key.clone() }
+    ConfigError.Invalid { path: s.path.clone(), message: "$prefix: expected $want" }
+}
+
+priv fn section(doc: toml.Value, path: str, name: str) -> Section fails { ConfigError } {
+    let table: toml.Value = toml.Value.Table { entries: [] }
+    if doc.get(name) is .Some(v) {
+        if !(v is .Table(_)) {
+            fail ConfigError.Invalid { path: path.clone(), message: "$name: expected a table" }
+        }
+        table = v.clone()
+    }
+    Section { path: path.clone(), name: name.clone(), table: move table }
+}
+
+priv fn sections(doc: toml.Value, path: str, name: str) -> Vec<Section> fails { ConfigError } {
+    let out: Vec<Section> = []
+    let .Some(v) = doc.get(name) else { return out }
+    let .Array(items) = v else {
+        fail ConfigError.Invalid { path: path.clone(), message: "$name: expected [[$name]] tables" }
+    }
+    for i in 0u64..items.len() {
+        if !(items[i] is .Table(_)) {
+            fail ConfigError.Invalid { path: path.clone(), message: "$name[$i]: expected a table" }
+        }
+        out.push(Section { path: path.clone(), name: "$name[$i]", table: items[i].clone() })
+    }
+    out
+}
+
+priv fn get_text(s: Section, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback.clone() }
+    match v {
+        .Str(text) => text.clone(),
+        _ => fail invalid_field(s, key, "a string"),
+    }
+}
+
+priv fn get_opt_text(s: Section, key: str) -> Option<str> fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return .None }
+    match v {
+        .Str(text) => if text.len() > 0 { Option.Some(text.clone()) } else { .None },
+        _ => fail invalid_field(s, key, "a string"),
+    }
+}
+
+priv fn need_text(s: Section, key: str) -> str fails { ConfigError } {
+    let text = get_text(s, key, "")?
+    if text.len() == 0 { fail invalid_field(s, key, "a non-empty string") }
+    text
+}
+
+priv fn get_flag(s: Section, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback }
+    match v {
+        .Bool(b) => b,
+        _ => fail invalid_field(s, key, "true or false"),
+    }
+}
+
+priv fn get_count(s: Section, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback }
+    match v {
+        .Int(n) => if n >= 0 { n.to_u64() } else { fail invalid_field(s, key, "zero or more") },
+        _ => fail invalid_field(s, key, "an integer"),
+    }
+}
+
+priv fn get_small(s: Section, key: str, fallback: u32) -> u32 fails { ConfigError } {
+    let n = get_count(s, key, fallback.to_u64())?
+    if n > 4294967295u64 { fail invalid_field(s, key, "at most 4294967295") }
+    n.to_u32()
+}
+
+priv fn get_texts(s: Section, key: str, fallback: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let .Some(v) = s.table.get(key) else { return fallback.clone() }
+    let .Array(items) = v else { fail invalid_field(s, key, "an array of strings") }
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Str(text) => out.push(text.clone()),
+            _ => fail invalid_field(s, key, "an array of strings"),
+        }
+    }
+    out
+}
+
+priv fn get_headers(s: Section, key: str) -> Vec<HeaderPair> fails { ConfigError } {
+    let out: Vec<HeaderPair> = []
+    let .Some(v) = s.table.get(key) else { return out }
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                match e.value {
+                    .Str(val) => out.push(HeaderPair { name: e.key.clone(), value: val.clone() }),
+                    _ => fail invalid_field(s, "$key.${e.key}", "a string"),
+                }
+            }
+            out
+        }
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                if !(items[i] is .Table(_)) {
+                    fail invalid_field(s, "$key[$i]", "a table with name and value")
+                }
+                let sub = Section { path: s.path.clone(), name: "${s.name}.$key[$i]", table: items[i].clone() }
+                out.push(HeaderPair {
+                    name: need_text(sub, "name")?,
+                    value: get_text(sub, "value", "")?,
+                })
+            }
+            out
+        }
+        _ => fail invalid_field(s, key, "a table or array of {name, value} tables"),
+    }
+}
+
+// ---- sieve.toml ----
+
+/// Loads `sieve.toml` from `path`, else `$SIEVE_CONFIG`, else `~/.config/sieve/sieve.toml`.
+/// A missing file returns [[default_config]].
+pub fn load_config(path: Option<str>) -> SieveConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let file = resolve_config_path(path)
+    if !file_exists(file)? { return default_config() }
+    parse_config(read_text_file(file)?, file)?
+}
+
+/// Parses `sieve.toml` text. `origin` names the source in errors.
+pub fn parse_config(text: str, origin: str) -> SieveConfig fails { ConfigError } {
+    let doc = parse_toml(text, origin)?
+    let d = default_config()
+    let root = Section { path: origin.clone(), name: "", table: doc.clone() }
+    let db = section(doc, origin, "db")?
+    let server = section(doc, origin, "server")?
+    let leech = section(doc, origin, "leech")?
+    let lint_sec = section(doc, origin, "lint")?
+
+    let lint_rules_file: Option<str> = get_opt_text(root, "lint_rules_file")?
+    if lint_rules_file is .None {
+        lint_rules_file = get_opt_text(lint_sec, "rules_file")?
+    }
+
+    let pages: Vec<PageConfig> = []
+    for ps in sections(doc, origin, "pages")? {
+        let page = parse_page(ps)?
+        for seen in pages {
+            if seen.name == page.name {
+                fail invalid_field(ps, "name", "a unique page name")
+            }
+        }
+        pages.push(move page)
+    }
+
+    let sources: Vec<SourceConfig> = []
+    for ss in sections(doc, origin, "sources")? {
+        let src = parse_source(ss)?
+        for seen in sources {
+            if seen.name == src.name {
+                fail invalid_field(ss, "name", "a unique source name")
+            }
+        }
+        sources.push(move src)
+    }
+
+    SieveConfig {
+        db: DbConfig {
+            driver: get_text(db, "driver", d.db.driver)?,
+            path: get_text(db, "path", d.db.path)?,
+            postgres_url_env: get_text(db, "postgres_url_env", d.db.postgres_url_env)?,
+        },
+        server: ServerConfig {
+            http_listen: get_text(server, "http_listen", d.server.http_listen)?,
+            api_token_env: get_text(server, "api_token_env", d.server.api_token_env)?,
+        },
+        leech: LeechConfig {
+            bin: get_text(leech, "bin", d.leech.bin)?,
+            cookies_path: get_text(leech, "cookies_path", d.leech.cookies_path)?,
+        },
+        lint_rules_file,
+        pages: move pages,
+        sources: move sources,
+    }
+}
+
+priv fn parse_page(s: Section) -> PageConfig fails { ConfigError } {
+    let name = need_text(s, "name")?
+    PageConfig {
+        name: name.clone(),
+        handle: get_text(s, "handle", "")?,
+        tag: get_text(s, "tag", name)?,
+        recap_window_hours: get_count(s, "recap_window_hours", 24)?,
+        bullet: get_text(s, "bullet", "- ")?,
+        min_followers: get_count(s, "min_followers", 0)?,
+        spotlight_cooldown_days: get_count(s, "spotlight_cooldown_days", 14)?,
+        rules_file: get_opt_text(s, "rules_file")?,
+        template_dir: get_opt_text(s, "template_dir")?,
+    }
+}
+
+priv fn parse_source(s: Section) -> SourceConfig fails { ConfigError } {
+    SourceConfig {
+        name: need_text(s, "name")?,
+        kind: need_text(s, "kind")?,
+        target: need_text(s, "target")?,
+        cron: get_text(s, "cron", "")?,
+        tags: get_texts(s, "tags", [])?,
+        weight: get_small(s, "weight", 1)?,
+        limit: get_count(s, "limit", 50)?,
+        headers: get_headers(s, "headers")?,
+        on_ingest: get_opt_text(s, "on_ingest")?,
+        enabled: get_flag(s, "enabled", true)?,
+    }
+}
+
+// ---- lint rules TOML ----
+
+/// Loads lint rules from `path` (after tilde expansion). Returns [[default_lint_rules]] when
+/// `path` is `.None` or empty.
+pub fn load_lint_rules(path: Option<str>) -> LintRulesConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let .Some(raw) = path else { return default_lint_rules() }
+    if raw.len() == 0 { return default_lint_rules() }
+    let file = expand_tilde(raw)
+    parse_lint_rules(read_text_file(file)?, file)?
+}
+
+/// Parses lint rules TOML. Supports both top-level keys and an optional `[rules]` section.
+pub fn parse_lint_rules(text: str, origin: str) -> LintRulesConfig fails { ConfigError } {
+    let doc = parse_toml(text, origin)?
+    let d = default_lint_rules()
+    let root = Section { path: origin.clone(), name: "", table: doc.clone() }
+    let rules_sec = section(doc, origin, "rules")?
+
+    let banned_substrings: Vec<str> = if doc.get("banned_substrings") is .Some(_) {
+        get_texts(root, "banned_substrings", d.banned_substrings)?
+    } else {
+        get_texts(rules_sec, "banned_substrings", d.banned_substrings)?
+    }
+
+    let max_handle_repeats: u64 = if doc.get("max_handle_repeats") is .Some(_) {
+        get_count(root, "max_handle_repeats", d.max_handle_repeats)?
+    } else {
+        get_count(rules_sec, "max_handle_repeats", d.max_handle_repeats)?
+    }
+
+    let forbid_em_dash: bool = if doc.get("forbid_em_dash") is .Some(_) {
+        get_flag(root, "forbid_em_dash", d.forbid_em_dash)?
+    } else {
+        get_flag(rules_sec, "forbid_em_dash", d.forbid_em_dash)?
+    }
+
+    let check_blacklist: bool = if doc.get("check_blacklist") is .Some(_) {
+        get_flag(root, "check_blacklist", d.check_blacklist)?
+    } else {
+        get_flag(rules_sec, "check_blacklist", d.check_blacklist)?
+    }
+
+    let banned_regexes: Vec<LintRuleEntry> = []
+    for rs in sections(doc, origin, "banned_regexes")? {
+        banned_regexes.push(parse_lint_rule_entry(rs)?)
+    }
+    if banned_regexes.len() == 0 {
+        for rs in sections(rules_sec.table, origin, "banned_regexes")? {
+            banned_regexes.push(parse_lint_rule_entry(rs)?)
+        }
+    }
+
+    LintRulesConfig {
+        banned_substrings: move banned_substrings,
+        banned_regexes: move banned_regexes,
+        max_handle_repeats,
+        forbid_em_dash,
+        check_blacklist,
+    }
+}
+
+priv fn parse_lint_rule_entry(s: Section) -> LintRuleEntry fails { ConfigError } {
+    LintRuleEntry {
+        name: need_text(s, "name")?,
+        pattern: need_text(s, "pattern")?,
+        severity: get_text(s, "severity", "error")?,
+        message: get_text(s, "message", "")?,
+    }
+}
+
+// ---- lookup helpers ----
+
+/// Finds a configured page by exact `name`.
+pub fn find_page(cfg: SieveConfig, name: str) -> Option<PageConfig> {
+    for p in cfg.pages {
+        if p.name == name { return Option.Some(p.clone()) }
+    }
+    .None
+}
+
+/// Finds a configured source by exact `name`.
+pub fn find_source(cfg: SieveConfig, name: str) -> Option<SourceConfig> {
+    for s in cfg.sources {
+        if s.name == name { return Option.Some(s.clone()) }
+    }
+    .None
+}

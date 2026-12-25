@@ -1,0 +1,176 @@
+// Pure validation of untrusted MCP tool arguments into typed Actions.
+namespace sieve.mcp
+
+pub const DEFAULT_QUERY_LIMIT: u64 = 20
+pub const MAX_QUERY_LIMIT: u64 = 1000
+pub const DEFAULT_GRAPH_WINDOW_HOURS: u64 = 168
+pub const DEFAULT_TRENDS_WINDOW_HOURS: u64 = 24
+pub const MAX_WINDOW_HOURS: u64 = 8760
+
+/// One validated MCP tool call.
+@derive(Eq, Show)
+pub enum Action {
+    Sync { source: Option<str> },
+    Query { query: str, limit: u64 },
+    Brief { page: str, series: str, window_hours: Option<u64> },
+    Graph { tag: str, window_hours: u64 },
+    Trends { tag: str, window_hours: u64 },
+    Content {
+        action: str,
+        id: Option<str>,
+        page: Option<str>,
+        series: Option<str>,
+        title: Option<str>,
+        body: Option<str>,
+        url: Option<str>,
+        item_ids: Vec<str>,
+        handles: Vec<str>,
+    },
+    Lint { text: str, page: Option<str> },
+    Doctor,
+}
+
+/// Why a tool call cannot run.
+@derive(Eq, Show)
+pub enum PlanError {
+    UnknownTool { name: str },
+    BadArguments { message: str },
+}
+
+priv fn scalar_text(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    if v.as_u64() is .Some(n) { return .Some("$n") }
+    .None
+}
+
+priv fn read_required_str(arguments: std.json.Value, field: str) -> str fails { PlanError } {
+    if arguments.get_view(field) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let trimmed: str = s.trim()
+            if !trimmed.is_empty() { return trimmed }
+        }
+    }
+    fail PlanError.BadArguments { message: "$field is required: a non-empty string" }
+}
+
+priv fn read_required_raw_str(arguments: std.json.Value, field: str) -> str fails { PlanError } {
+    if arguments.get_view(field) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fail PlanError.BadArguments { message: "$field is required: a string" }
+}
+
+priv fn read_optional_str(arguments: std.json.Value, field: str) -> Option<str> fails { PlanError } {
+    if arguments.get_view(field) is .Some(v) {
+        if v.is_null() { return .None }
+        if v.as_str() is .Some(s) {
+            let trimmed: str = s.trim()
+            return if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        fail PlanError.BadArguments { message: "$field must be a string" }
+    }
+    .None
+}
+
+priv fn read_optional_raw_str(arguments: std.json.Value, field: str) -> Option<str> fails { PlanError } {
+    if arguments.get_view(field) is .Some(v) {
+        if v.is_null() { return .None }
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+        fail PlanError.BadArguments { message: "$field must be a string" }
+    }
+    .None
+}
+
+priv fn read_optional_u64(
+    arguments: std.json.Value,
+    field: str,
+    max_val: u64,
+) -> Option<u64> fails { PlanError } {
+    if arguments.get_view(field) is .Some(v) {
+        if v.is_null() { return .None }
+        if scalar_text(v) is .Some(text) {
+            let n: u64 = std.num.parse_u64(text) ?? 0
+            if n > 0 { return .Some(std.num.min<u64>(n, max_val)) }
+        }
+        fail PlanError.BadArguments { message: "$field must be a positive integer" }
+    }
+    .None
+}
+
+priv fn read_str_array(arguments: std.json.Value, field: str) -> Vec<str> fails { PlanError } {
+    let out: Vec<str> = []
+    if arguments.get_view(field) is .Some(v) {
+        if v.is_null() { return out }
+        if !v.is_array() {
+            fail PlanError.BadArguments { message: "$field must be an array of strings" }
+        }
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) {
+                if scalar_text(item) is .Some(text) {
+                    let trimmed: str = text.trim()
+                    if !trimmed.is_empty() { out.push(trimmed) }
+                } else {
+                    fail PlanError.BadArguments { message: "every element of $field must be a string" }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validates one MCP `tools/call` into a typed `Action`.
+pub fn plan_tool_call(name: str, arguments: std.json.Value) -> Action fails { PlanError } {
+    if name == "sync" {
+        let source: Option<str> = read_optional_str(arguments, "source")?
+        return Action.Sync { source }
+    }
+    if name == "query" {
+        let query: str = read_required_str(arguments, "query")?
+        let limit: u64 = read_optional_u64(arguments, "limit", MAX_QUERY_LIMIT)? ?? DEFAULT_QUERY_LIMIT
+        return Action.Query { query, limit }
+    }
+    if name == "brief" {
+        let page: str = read_required_str(arguments, "page")?
+        let series: str = read_required_str(arguments, "series")?
+        let window_hours: Option<u64> = read_optional_u64(arguments, "window_hours", MAX_WINDOW_HOURS)?
+        return Action.Brief { page, series, window_hours }
+    }
+    if name == "graph" {
+        let tag: str = read_required_str(arguments, "tag")?
+        let window_hours: u64 = read_optional_u64(arguments, "window_hours", MAX_WINDOW_HOURS)? ?? DEFAULT_GRAPH_WINDOW_HOURS
+        return Action.Graph { tag, window_hours }
+    }
+    if name == "trends" {
+        let tag: str = read_required_str(arguments, "tag")?
+        let window_hours: u64 = read_optional_u64(arguments, "window_hours", MAX_WINDOW_HOURS)? ?? DEFAULT_TRENDS_WINDOW_HOURS
+        return Action.Trends { tag, window_hours }
+    }
+    if name == "content" {
+        let action: str = read_required_str(arguments, "action")?
+        let valid: bool = action == "add" || action == "approve" || action == "publish"
+            || action == "reject" || action == "list"
+        if !valid {
+            fail PlanError.BadArguments {
+                message: "action must be one of: add, approve, publish, reject, list",
+            }
+        }
+        let id: Option<str> = read_optional_str(arguments, "id")?
+        let page: Option<str> = read_optional_str(arguments, "page")?
+        let series: Option<str> = read_optional_str(arguments, "series")?
+        let title: Option<str> = read_optional_raw_str(arguments, "title")?
+        let body: Option<str> = read_optional_raw_str(arguments, "body")?
+        let url: Option<str> = read_optional_str(arguments, "url")?
+        let item_ids: Vec<str> = read_str_array(arguments, "item_ids")?
+        let handles: Vec<str> = read_str_array(arguments, "handles")?
+        return Action.Content { action, id, page, series, title, body, url, item_ids, handles }
+    }
+    if name == "lint" {
+        let text: str = read_required_raw_str(arguments, "text")?
+        let page: Option<str> = read_optional_str(arguments, "page")?
+        return Action.Lint { text, page }
+    }
+    if name == "doctor" {
+        return .Doctor
+    }
+    fail PlanError.UnknownTool { name: name.clone() }
+}

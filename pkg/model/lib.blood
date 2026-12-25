@@ -1,0 +1,206 @@
+namespace sieve.model
+
+// Canonical generic data models shared across all Sieve packages.
+// Zero ecosystem names, URLs, or editorial rules are hardcoded here.
+
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub id: str
+    pub source_name: str
+    pub kind: str
+    pub tags: Vec<str>
+    pub author_handle: str
+    pub author_name: str
+    pub title: str
+    pub text: str
+    pub url: str
+    pub quoted_id: Option<str>
+    pub retweeted_id: Option<str>
+    pub in_reply_to_id: Option<str>
+    pub likes: u64
+    pub retweets: u64
+    pub quotes: u64
+    pub replies: u64
+    pub views: u64
+    pub created_at_epoch: i64
+    pub ingested_at_ns: i64
+    pub raw_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MetricSnapshot {
+    pub item_id: str
+    pub likes: u64
+    pub retweets: u64
+    pub quotes: u64
+    pub replies: u64
+    pub views: u64
+    pub captured_at_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Entity {
+    pub handle: str
+    pub name: str
+    pub tags: Vec<str>
+    pub entity_type: str
+    pub is_native: bool
+    pub is_vip: bool
+    pub is_official: bool
+    pub partner_status: str
+    pub followers: u64
+    pub median_views: u64
+    pub median_likes: u64
+    pub notes: str
+    pub updated_at_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Edge {
+    pub src_handle: str
+    pub dst_handle: str
+    pub kind: str
+    pub weight: u32
+    pub item_id: str
+    pub tags: Vec<str>
+    pub created_at_epoch: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContentItem {
+    pub id: str
+    pub page: str
+    pub series: str
+    pub status: str
+    pub title: str
+    pub body: str
+    pub published_url: Option<str>
+    pub covered_item_ids: Vec<str>
+    pub covered_handles: Vec<str>
+    pub created_at_ns: i64
+    pub updated_at_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceRun {
+    pub source_name: str
+    pub started_at_ns: i64
+    pub finished_at_ns: i64
+    pub ok: bool
+    pub items_added: u64
+    pub error_message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GraphRank {
+    pub handle: str
+    pub score_bps: u64
+    pub in_degree: u64
+    pub vip_in_degree: u64
+    pub hop_distance: Option<u32>
+    pub is_known: bool
+    pub entity_type: str
+    pub partner_status: str
+    pub followers: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoryCluster {
+    pub cluster_id: u64
+    pub lead_item_id: str
+    pub lead_author: str
+    pub lead_text: str
+    pub lead_url: str
+    pub item_ids: Vec<str>
+    pub authors: Vec<str>
+    pub total_engagement: u64
+    pub vip_mentions: u64
+    pub has_active_partner: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DebateCluster {
+    pub handles: Vec<str>
+    pub edge_count: u64
+    pub sample_item_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GraphReport {
+    pub tag: str
+    pub window_hours: u64
+    pub nodes: u64
+    pub edges: u64
+    pub top_ranked: Vec<GraphRank>
+    pub discovered_new: Vec<GraphRank>
+    pub hop1_alpha: Vec<GraphRank>
+    pub hop2_alpha: Vec<GraphRank>
+    pub debates: Vec<DebateCluster>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrendTerm {
+    pub term: str
+    pub count: u64
+    pub unique_authors: u64
+    pub sample_item_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrendReport {
+    pub tag: str
+    pub window_hours: u64
+    pub total_items: u64
+    pub p50_engagement: u64
+    pub p90_engagement: u64
+    pub p95_engagement: u64
+    pub terms: Vec<TrendTerm>
+    pub breakout_item_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BriefReport {
+    pub page: str
+    pub series: str
+    pub tag: str
+    pub window_hours: u64
+    pub clusters: Vec<StoryCluster>
+    pub candidates: Vec<GraphRank>
+    pub debates: Vec<DebateCluster>
+    pub trends: Vec<TrendTerm>
+    pub excluded_already_covered: u64
+    pub warning: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LintIssue {
+    pub severity: str
+    pub rule: str
+    pub line: u64
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LintReport {
+    pub ok: bool
+    pub errors: u64
+    pub warnings: u64
+    pub issues: Vec<LintIssue>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub ok: bool
+    pub items_count: u64
+    pub entities_count: u64
+    pub edges_count: u64
+    pub content_count: u64
+    pub checks: Vec<DoctorCheck>
+}

@@ -1,0 +1,327 @@
+namespace sieve.intel
+
+priv fn map_graph_err(e: graph.Error) -> IntelError {
+    IntelError.Graph { message: std.text.show<graph.Error>(e) }
+}
+
+priv fn cmp_graph_rank(a: sieve.model.GraphRank, b: sieve.model.GraphRank) -> Ordering {
+    let c1: Ordering = cmp_u64_desc(a.score_bps, b.score_bps)
+    if c1 != .Equal {
+        return c1
+    }
+    let c2: Ordering = cmp_u64_desc(a.vip_in_degree, b.vip_in_degree)
+    if c2 != .Equal {
+        return c2
+    }
+    let c3: Ordering = cmp_u64_desc(a.in_degree, b.in_degree)
+    if c3 != .Equal {
+        return c3
+    }
+    cmp_str_asc(a.handle, b.handle)
+}
+
+priv fn cmp_debate_cluster(a: sieve.model.DebateCluster, b: sieve.model.DebateCluster) -> Ordering {
+    let c1: Ordering = cmp_u64_desc(a.edge_count, b.edge_count)
+    if c1 != .Equal {
+        return c1
+    }
+    cmp_u64_desc(a.handles.len(), b.handles.len())
+}
+
+pub fn compute_graph_report(
+    tag: str,
+    window_hours: u64,
+    edges: [sieve.model.Edge],
+    entities: [sieve.model.Entity],
+) -> sieve.model.GraphReport fails { IntelError } {
+    let entity_map: Map<str, sieve.model.Entity> = Map.new<str, sieve.model.Entity>()
+    for i in 0u64..entities.len() {
+        let h: str = normalize_handle(entities[i].handle)
+        if !h.is_empty() {
+            entity_map.insert(move h, entities[i].clone())
+        }
+    }
+
+    let handle_to_idx: Map<str, u64> = Map.new<str, u64>()
+    let handles: Vec<str> = []
+    let filtered_src: Vec<u64> = []
+    let filtered_dst: Vec<u64> = []
+    let filtered_w: Vec<u64> = []
+    let filtered_item_ids: Vec<str> = []
+
+    for i in 0u64..edges.len() {
+        let e: sieve.model.Edge = edges[i].clone()
+        if !has_tag(e.tags.view_of(), tag) {
+            continue
+        }
+        let src: str = normalize_handle(e.src_handle)
+        let dst: str = normalize_handle(e.dst_handle)
+        if src.is_empty() || dst.is_empty() || src == dst {
+            continue
+        }
+        let src_idx: u64 = if handle_to_idx.lookup(src) is .Some(idx) {
+            idx
+        } else {
+            let idx: u64 = handles.len()
+            handles.push(src.clone())
+            handle_to_idx.insert(src.clone(), idx)
+            idx
+        }
+        let dst_idx: u64 = if handle_to_idx.lookup(dst) is .Some(idx) {
+            idx
+        } else {
+            let idx: u64 = handles.len()
+            handles.push(dst.clone())
+            handle_to_idx.insert(dst.clone(), idx)
+            idx
+        }
+        let w: u64 = if e.weight == 0u32 { 1u64 } else { e.weight.to_u64() }
+        filtered_src.push(src_idx)
+        filtered_dst.push(dst_idx)
+        filtered_w.push(w)
+        filtered_item_ids.push(e.item_id)
+    }
+
+    let n: u64 = handles.len()
+    let m: u64 = filtered_src.len()
+    if n == 0u64 {
+        return sieve.model.GraphReport {
+            tag: tag.clone(),
+            window_hours,
+            nodes: 0u64,
+            edges: 0u64,
+            top_ranked: [],
+            discovered_new: [],
+            hop1_alpha: [],
+            hop2_alpha: [],
+            debates: [],
+        }
+    }
+
+    let g: graph.DiGraph<str, u64> = graph.DiGraph.with_capacity<str, u64>(n, m)
+    for u in 0u64..n {
+        match try g.add_node(handles[u].clone()) {
+            .Ok(_) => {}
+            .Err(err) => fail map_graph_err(err),
+        }
+    }
+    for i in 0u64..m {
+        let u_id: graph.NodeId = graph.NodeId.from_u32(filtered_src[i].to_u32())
+        let v_id: graph.NodeId = graph.NodeId.from_u32(filtered_dst[i].to_u32())
+        match try g.add_edge(u_id, v_id, filtered_w[i]) {
+            .Ok(_) => {}
+            .Err(err) => fail map_graph_err(err),
+        }
+    }
+
+    let csr: graph.CsrDiGraph<str, u64> = g.to_csr()
+
+    let is_seed: Vec<bool> = Vec.filled<bool>(n, false)
+    let seed_ids: Vec<graph.NodeId> = []
+    for u in 0u64..n {
+        if entity_map.get_view(handles[u]) is .Some(ent) {
+            let status: str = ascii_lower(ent.partner_status)
+            if (ent.is_vip || ent.is_official) && status != "blacklisted" && status != "blacklist" {
+                is_seed[u] = true
+                seed_ids.push(graph.NodeId.from_u32(u.to_u32()))
+            }
+        }
+    }
+
+    let vip_in_deg: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0u64..m {
+        if is_seed[filtered_src[i]] {
+            let dst_i: u64 = filtered_dst[i]
+            vip_in_deg[dst_i] = vip_in_deg[dst_i] + 1u64
+        }
+    }
+
+    let seed_vec: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    if !seed_ids.is_empty() {
+        let sw: f64 = 1.0 / seed_ids.len().to_f64()
+        for i in 0u64..seed_ids.len() {
+            seed_vec[seed_ids[i].index()] = sw
+        }
+    } else {
+        let uw: f64 = 1.0 / n.to_f64()
+        for u in 0u64..n {
+            seed_vec[u] = uw
+        }
+    }
+
+    let score: Vec<f64> = seed_vec.clone()
+    for _round in 0u64..10u64 {
+        let next: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        for u in 0u64..n {
+            next[u] = 0.15 * seed_vec[u]
+        }
+        for u in 0u64..n {
+            let uid: graph.NodeId = graph.NodeId.from_u32(u.to_u32())
+            let nbrs: [u32] = match try csr.neighbor_ids_raw(uid) {
+                .Ok(v) => v,
+                .Err(err) => fail map_graph_err(err),
+            }
+            let wts: [u64] = match try csr.edge_weights_of(uid) {
+                .Ok(v) => v,
+                .Err(err) => fail map_graph_err(err),
+            }
+            let total_w: u64 = 0u64
+            for k in 0u64..wts.len() {
+                total_w += wts[k]
+            }
+            if total_w > 0u64 && score[u] > 0.0 {
+                let share: f64 = (0.85 * score[u]) / total_w.to_f64()
+                for k in 0u64..nbrs.len() {
+                    let v: u64 = nbrs[k].to_u64()
+                    next[v] = next[v] + share * wts[k].to_f64()
+                }
+            }
+        }
+        score = move next
+    }
+
+    let total_score: f64 = 0.0
+    for u in 0u64..n {
+        total_score = total_score + score[u]
+    }
+
+    let hops: Vec<Option<u32>> = Vec.filled<Option<u32>>(n, .None)
+    for si in 0u64..seed_ids.len() {
+        let tree: graph.BfsTree = match try csr.bfs_tree(seed_ids[si]) {
+            .Ok(v) => v,
+            .Err(err) => fail map_graph_err(err),
+        }
+        for u in 0u64..n {
+            if tree.distance(graph.NodeId.from_u32(u.to_u32())) is .Some(d) {
+                let d32: u32 = d.to_u32()
+                if hops[u] is .Some(prev) {
+                    if d32 < prev {
+                        hops[u] = .Some(d32)
+                    }
+                } else {
+                    hops[u] = .Some(d32)
+                }
+            }
+        }
+    }
+
+    let top_ranked: Vec<sieve.model.GraphRank> = Vec.with_capacity<sieve.model.GraphRank>(n)
+    for u in 0u64..n {
+        let uid: graph.NodeId = graph.NodeId.from_u32(u.to_u32())
+        let in_deg: u64 = match try g.in_degree(uid) {
+            .Ok(v) => v,
+            .Err(err) => fail map_graph_err(err),
+        }
+        let bps: u64 = if total_score > 0.0 {
+            ((score[u] / total_score) * 10000.0 + 0.5).to_u64()
+        } else {
+            0u64
+        }
+        let is_known: bool = false
+        let entity_type: str = "unknown"
+        let partner_status: str = "none"
+        let followers: u64 = 0u64
+        if entity_map.get_view(handles[u]) is .Some(ent) {
+            is_known = true
+            entity_type = ent.entity_type.clone()
+            partner_status = ent.partner_status.clone()
+            followers = ent.followers
+        }
+        top_ranked.push(sieve.model.GraphRank {
+            handle: handles[u].clone(),
+            score_bps: bps,
+            in_degree: in_deg,
+            vip_in_degree: vip_in_deg[u],
+            hop_distance: hops[u],
+            is_known,
+            entity_type,
+            partner_status,
+            followers,
+        })
+    }
+    top_ranked.sort_by { a, b => cmp_graph_rank(a, b) }
+
+    let discovered_new: Vec<sieve.model.GraphRank> = []
+    let hop1_alpha: Vec<sieve.model.GraphRank> = []
+    let hop2_alpha: Vec<sieve.model.GraphRank> = []
+    for i in 0u64..top_ranked.len() {
+        let r: sieve.model.GraphRank = top_ranked[i].clone()
+        if !r.is_known && (r.vip_in_degree >= 1u64 || r.in_degree >= 2u64) {
+            discovered_new.push(r.clone())
+        }
+        if r.hop_distance is .Some(d) {
+            if d == 1u32 {
+                hop1_alpha.push(r.clone())
+            } else if d == 2u32 {
+                hop2_alpha.push(r.clone())
+            }
+        }
+    }
+
+    let sccs: graph.Components = csr.tarjan_scc()
+    let debates: Vec<sieve.model.DebateCluster> = []
+    for ci in 0u64..sccs.len() {
+        let comp: [graph.NodeId] = sccs.component(ci)
+        if comp.len() < 2u64 {
+            continue
+        }
+        let comp_set: Set<u64> = Set.new<u64>()
+        let comp_handles: Vec<str> = Vec.with_capacity<str>(comp.len())
+        for k in 0u64..comp.len() {
+            let idx: u64 = comp[k].index()
+            let _ = comp_set.insert(idx)
+            comp_handles.push(handles[idx].clone())
+        }
+        comp_handles.sort_by { a, b => cmp_str_asc(a, b) }
+
+        let edge_count: u64 = 0u64
+        let sample_set: Set<str> = Set.new<str>()
+        let sample_ids: Vec<str> = []
+        for ei in 0u64..m {
+            if comp_set.contains(filtered_src[ei]) && comp_set.contains(filtered_dst[ei]) {
+                edge_count += 1u64
+                let iid: str = filtered_item_ids[ei].clone()
+                if !iid.is_empty() && sample_ids.len() < 10u64 && !sample_set.contains(iid) {
+                    let _ = sample_set.insert(iid.clone())
+                    sample_ids.push(move iid)
+                }
+            }
+        }
+        debates.push(sieve.model.DebateCluster {
+            handles: comp_handles,
+            edge_count,
+            sample_item_ids: sample_ids,
+        })
+    }
+    debates.sort_by { a, b => cmp_debate_cluster(a, b) }
+
+    sieve.model.GraphReport {
+        tag: tag.clone(),
+        window_hours,
+        nodes: n,
+        edges: m,
+        top_ranked,
+        discovered_new,
+        hop1_alpha,
+        hop2_alpha,
+        debates,
+    }
+}
+
+pub fn analyze_graph(
+    mut store: sieve.store.Store,
+    tag: str,
+    window_hours: u64,
+    now_epoch: i64,
+) -> sieve.model.GraphReport needs { std.sys.Fs } fails { IntelError } {
+    let since_epoch: i64 = now_epoch - (window_hours.to_i64() * 3600i64)
+    let edges: Vec<sieve.model.Edge> = match try sieve.store.list_edges_window(mut store, tag, since_epoch) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    let entities: Vec<sieve.model.Entity> = match try sieve.store.list_entities(mut store, tag) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    compute_graph_report(tag, window_hours, edges.view_of(), entities.view_of())?
+}

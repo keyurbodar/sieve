@@ -1,0 +1,261 @@
+// HTTP transport for MCP: POST `/mcp` with Bearer auth + GET `/health` returning 200 OK JSON.
+namespace sieve.mcp
+
+priv const MAX_BODY_BYTES: u64 = 4_194_304
+priv const MAX_RESPONSE_QUEUE: u64 = 33_554_432
+priv const MAX_CONNECTIONS: u64 = 64
+priv const TICK_MS: u64 = 250
+
+/// Why the HTTP server could not run.
+@derive(Eq, Show)
+pub enum ServeError {
+    BadAddress { addr: str },
+    Io { message: str },
+}
+
+/// Routing decision for an incoming HTTP request.
+@derive(Copy, Eq, Show)
+pub enum HttpRoute {
+    Health,
+    Message,
+    Refuse { status: u16 },
+}
+
+/// Routes one HTTP request using method, path, headers, token, and loopback status.
+pub fn route_http_request(
+    is_post: bool,
+    is_get: bool,
+    path: str,
+    auth_header: str,
+    origin: str,
+    expected_token: Option<str>,
+    is_loopback: bool,
+) -> HttpRoute {
+    if is_get && path == "/health" {
+        return .Health
+    }
+    if path != "/mcp" {
+        return HttpRoute.Refuse { status: 404 }
+    }
+    if !is_post {
+        return HttpRoute.Refuse { status: 405 }
+    }
+    if !check_bearer_auth(auth_header, expected_token, is_loopback) {
+        return HttpRoute.Refuse { status: 401 }
+    }
+    let has_token: bool = match expected_token {
+        .Some(t) => !t.is_empty(),
+        .None => false,
+    }
+    if !has_token && !origin.is_empty() && !is_local_origin(origin) {
+        return HttpRoute.Refuse { status: 403 }
+    }
+    .Message
+}
+
+priv struct PendingPost {
+    id: http.ConnId
+    payload: Vec<u8>
+}
+
+priv struct Gate {
+    expected_token: Option<str>
+    is_loopback: bool
+    pending: Vec<PendingPost>
+    notifications: Vec<Vec<u8>>
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    try {
+        let span: std.bytes.Span = http.header(rx, head, name)?
+        http.text(rx, span.off.to_u64(), span.off.to_u64() + span.len.to_u64())?
+    } catch {
+        NotFound {} => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn gate_route(h: Gate, head: http.RequestHead, rx: [u8]) -> HttpRoute {
+    route_http_request(
+        head.method is .Post,
+        head.method is .Get,
+        http.path(rx, head),
+        header_text(rx, head, "authorization"),
+        header_text(rx, head, "origin"),
+        h.expected_token.clone(),
+        h.is_loopback,
+    )
+}
+
+priv fn health_body() -> str {
+    "{\"status\":\"ok\",\"server\":\"$SERVER_NAME\",\"version\":\"$SERVER_VERSION\"}"
+}
+
+impl http.StreamHandler for Gate {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if gate_route(h, head, rx) is .Refuse { status } {
+            http.write_bytes_response(mut tx, status, "text/plain", [], date, true)
+            return false
+        }
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        match gate_route(h, req.head, rx) {
+            .Health => {
+                http.write_bytes_response(mut tx, 200, "application/json", health_body(), date, close)
+                .Respond
+            },
+            .Message => {
+                let from: u64 = req.body.off.to_u64()
+                let payload: Vec<u8> = []
+                payload.push_bytes(rx[from..from + req.body.len.to_u64()])
+                if is_notification(payload) {
+                    h.notifications.push(payload)
+                    http.write_bytes_response(mut tx, 202, "text/plain", [], date, close)
+                    return .Respond
+                }
+                h.pending.push(PendingPost { id, payload })
+                http.StreamAction.StartSse { config: http.SseConfig { max_queue_bytes: MAX_RESPONSE_QUEUE } }
+            },
+            .Refuse { status } => {
+                http.write_bytes_response(mut tx, status, "text/plain", [], date, close)
+                .Respond
+            },
+        }
+    }
+
+    fn on_stream_close(mut h: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        let _ = id
+        let _ = reason
+    }
+
+    fn on_upgrade_detach(mut h: Self, move detached: http.DetachedConn) {
+        let _ = http.DetachedConn.into_raw(move detached)
+    }
+}
+
+priv fn resolve_api_token(cfg: sieve.config.SieveConfig) -> Option<str> needs { std.sys.Env } {
+    let env_name: str = cfg.server.api_token_env.trim()
+    if env_name.is_empty() { return .None }
+    match std.sys.Env.var(env_name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+/// Serves MCP over HTTP on `listen_addr` (`host:port`) with POST `/mcp` and GET `/health`.
+pub fn run_http(
+    mut store: sieve.store.Store,
+    listen_addr: str,
+    cfg: sieve.config.SieveConfig,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { ServeError } {
+    let parsed: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse(listen_addr)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(addr) = parsed else {
+        fail ServeError.BadAddress { addr: listen_addr.clone() }
+    }
+    let expected_token: Option<str> = resolve_api_token(cfg)
+    let is_loopback: bool = is_loopback_addr(listen_addr)
+    if !is_loopback && expected_token.is_none() {
+        std.sys.Stdio.eprintln("sieve mcp: warning: $listen_addr is non-loopback with no API token configured; POST /mcp will return 401")
+    }
+    try {
+        serve_http_loop(mut store, addr, cfg, expected_token, is_loopback)?
+    } catch {
+        e => fail ServeError.Io { message: "$e" },
+    }
+}
+
+priv fn serve_http_loop(
+    mut store: sieve.store.Store,
+    addr: std.sys.SocketAddr,
+    cfg: sieve.config.SieveConfig,
+    expected_token: Option<str>,
+    is_loopback: bool,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor: http.Reactor = http.Reactor.open(http.Config { max_body: MAX_BODY_BYTES }, raw, MAX_CONNECTIONS)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let gate = Gate {
+        expected_token: expected_token.clone(),
+        is_loopback,
+        pending: [],
+        notifications: [],
+    }
+    let closing: Vec<http.ConnId> = []
+    let session: Session = Session.new()
+    std.sys.Stdio.eprintln("sieve mcp: listening on http://${addr.text()}/mcp (health: /health)")
+    let running: bool = true
+    while running {
+        let before: http.Now = date.now()
+        reactor.wait_capped(before.ms, TICK_MS)?
+        reactor.dispatch_stream_sockets(sockets, mut gate, date.now())?
+        for payload in move std.mem.replace<Vec<Vec<u8>>>(mut gate.notifications, []) {
+            let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = session.respond(payload, mut unused)
+        }
+        for post in move std.mem.replace<Vec<PendingPost>>(mut gate.pending, []) {
+            let cancelled: bool = if request_id(post.payload) is .Some(id) {
+                session.take_cancelled(id)
+            } else {
+                false
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if cancelled || !handle_message(mut session, mut store, cfg, post.payload, mut out) {
+                let _ = reactor.close_stream_sockets(sockets, post.id)
+                continue
+            }
+            let text: str = out.into_str_lossy()
+            match reactor.push_sse_sockets(sockets, post.id, "message", "", text, date.now().ms) {
+                .Sent => { let _ = reactor.close_stream_sockets(sockets, post.id) },
+                .Queued => closing.push(post.id),
+                .Overflow | .Stale | .Closed => (),
+            }
+        }
+        session.clear_cancelled()
+        let still: Vec<http.ConnId> = []
+        for id in closing {
+            match reactor.stream_queued(id) {
+                .Some(0) => { let _ = reactor.close_stream_sockets(sockets, id) },
+                .Some(_) => still.push(id),
+                .None => (),
+            }
+        }
+        closing = still
+    }
+}

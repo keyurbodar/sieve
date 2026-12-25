@@ -1,0 +1,159 @@
+// Typed command-line arguments for `sieve`, derived with `cli.Command`.
+namespace sieve.cli
+
+/// How command results are printed.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum OutputFormat {
+    Markdown,
+    Json,
+    Compact,
+}
+
+/// Which transport `sieve mcp` serves.
+@derive(cli.Value, Copy, Eq, Show)
+pub enum TransportKind {
+    Stdio,
+    Http,
+}
+
+/// Subcommands under `sieve content`.
+@derive(cli.Command, Eq, Show)
+pub enum ContentVerb {
+    /// Add a new draft to the editorial content ledger.
+    Add {
+        @cli.Command(help: "Editorial page name")
+        page: str,
+        @cli.Command(help: "Editorial series name")
+        series: str,
+        @cli.Command(help: "Content title")
+        title: str,
+        @cli.Command(help: "Content body text")
+        body: Option<str>,
+        @cli.Command(help: "Optional explicit content ID")
+        id: Option<str>,
+        @cli.Command(help: "Covered source item IDs (comma-separated)")
+        item_ids: Option<str>,
+        @cli.Command(help: "Covered entity handles (comma-separated)")
+        handles: Option<str>,
+    },
+    /// Approve a content item by ID.
+    Approve {
+        @cli.Command(positional: true, help: "Content item ID")
+        id: str,
+    },
+    /// Mark a content item as published.
+    Publish {
+        @cli.Command(positional: true, help: "Content item ID")
+        id: str,
+        @cli.Command(help: "Published URL")
+        url: Option<str>,
+    },
+    /// Reject a content item by ID.
+    Reject {
+        @cli.Command(positional: true, help: "Content item ID")
+        id: str,
+    },
+    /// List content ledger items.
+    List {
+        @cli.Command(help: "Filter by page")
+        page: Option<str>,
+        @cli.Command(help: "Filter by status")
+        status: Option<str>,
+    },
+}
+
+/// Top-level `sieve` subcommands.
+@derive(cli.Command, Eq, Show)
+pub enum Verb {
+    /// Sync one configured source, or all enabled sources if omitted.
+    Sync {
+        @cli.Command(positional: true, help: "Optional source name")
+        source: Option<str>,
+    },
+    /// Run per-source cron schedules with config hot-reload and Lua hooks.
+    Daemon {
+        @cli.Command(default: "30", help: "Scheduler tick interval in seconds")
+        tick_sec: u64,
+    },
+    /// Full-text FTS5 search over sieve.db (zero external API calls).
+    Query {
+        @cli.Command(positional: true, help: "FTS5 search query")
+        fts: str,
+        @cli.Command(short: "n", default: "20", help: "Maximum items to print")
+        limit: u64,
+    },
+    /// Run a read-only SQL query directly against sieve.db.
+    Sql {
+        @cli.Command(positional: true, help: "Read-only SQL query")
+        query: str,
+        @cli.Command(short: "n", default: "100", help: "Maximum rows to print")
+        limit: u64,
+    },
+    /// Compute VIP attention graph, discoveries, 2-hop alpha, and debates.
+    Graph {
+        @cli.Command(positional: true, help: "Tag to analyze")
+        tag: str,
+        @cli.Command(default: "168", help: "Lookback window in hours")
+        window: u64,
+    },
+    /// Compute surging terms and virality quantiles for a tag.
+    Trends {
+        @cli.Command(positional: true, help: "Tag to analyze")
+        tag: str,
+        @cli.Command(default: "24", help: "Lookback window in hours")
+        window: u64,
+    },
+    /// Build a full pre-clustered editorial dossier for a page and series.
+    Brief {
+        @cli.Command(positional: true, help: "Configured page name")
+        page: str,
+        @cli.Command(positional: true, help: "Configured series name")
+        series: str,
+        @cli.Command(help: "Lookback window in hours (defaults to series config)")
+        window: Option<u64>,
+    },
+    /// Manage the editorial content ledger.
+    Content { verb: ContentVerb },
+    /// Run the fail-closed editorial linter on a file (exits 1 on failure).
+    Lint {
+        @cli.Command(positional: true, help: "Path to draft file")
+        file: str,
+        @cli.Command(help: "Optional page name for page-scoped rules")
+        page: Option<str>,
+    },
+    /// Compare two text or tierlist files.
+    Diff {
+        @cli.Command(positional: true, help: "Path to older file")
+        old_file: str,
+        @cli.Command(positional: true, help: "Path to newer file")
+        new_file: str,
+        @cli.Command(help: "Compare as structured tierlists")
+        tierlist: bool,
+    },
+    /// Run a full system completeness and health audit (exits 1 if unhealthy).
+    Doctor,
+    /// Serve Sieve over the Model Context Protocol.
+    Mcp {
+        @cli.Command(help: "Transport (stdio or http)")
+        transport: Option<TransportKind>,
+        @cli.Command(value_name: "ADDR", help: "HTTP listen address (default: 127.0.0.1:8788)")
+        listen: Option<str>,
+    },
+}
+
+/// Global flags accepted before or after any subcommand.
+@derive(cli.Command, Eq, Show)
+pub struct GlobalArgs {
+    @cli.Command(value_name: "PATH", help: "Path to sieve.toml config file")
+    pub config: Option<str>
+    @cli.Command(help: "Output format: markdown, json, or compact")
+    pub format: Option<OutputFormat>
+}
+
+/// Config-driven media intelligence, attention-graph, and editorial engine.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "sieve", about: "Config-driven media intelligence, attention-graph, and editorial engine", version: "0.1.0")
+pub struct SieveArgs {
+    pub global: GlobalArgs
+    pub verb: Verb
+}

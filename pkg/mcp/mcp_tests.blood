@@ -1,0 +1,186 @@
+// Unit tests for `sieve.mcp`: initialize, tools/list (8 tools), bearer auth, planning, and formatters.
+namespace sieve.mcp
+
+priv fn exchange(mut s: Session, payload: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.respond(payload, mut out) { out.into_str_lossy() } else { "" }
+}
+
+priv fn request(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn plan_json(name: str, arguments: str) -> Action fails { PlanError } {
+    let v: std.json.Value = std.json.decode<std.json.Value>(arguments) ?? std.json.Value.Null
+    plan_tool_call(name, v)?
+}
+
+test "initialize returns protocol version and server info" {
+    let s: Session = Session.new()
+    let r: str = exchange(mut s, request(1, "initialize", "{}"))
+    let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
+    let .Some(result) = doc.get_view("result") else { assert false; return }
+    let .Some(version) = result.get_view("protocolVersion") else { assert false; return }
+    assert version.as_str() == Option.Some(PROTOCOL_VERSION)
+    assert r.contains("\"name\":\"sieve\"")
+}
+
+test "tools/list returns all 8 tools in order" {
+    let s: Session = Session.new()
+    let r: str = exchange(mut s, request(2, "tools/list", "{}"))
+    let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
+    let .Some(result) = doc.get_view("result") else { assert false; return }
+    let .Some(tools) = result.get_view("tools") else { assert false; return }
+    assert tools.len() == 8
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { assert false; return }
+        let .Some(name) = tool.get_view("name") else { assert false; return }
+        assert name.as_str() == Option.Some(TOOL_NAMES[i])
+        let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
+        let .Some(kind) = schema.get_view("type") else { assert false; return }
+        assert kind.as_str() == Option.Some("object")
+    }
+}
+
+test "check_bearer_auth enforces token when set and rejects non-loopback without token" {
+    assert check_bearer_auth("Bearer secret-token", .Some("secret-token"), false)
+    assert check_bearer_auth("Bearer secret-token", .Some("secret-token"), true)
+    assert !check_bearer_auth("Bearer wrong-token", .Some("secret-token"), true)
+    assert !check_bearer_auth("", .Some("secret-token"), true)
+    assert !check_bearer_auth("Basic secret-token", .Some("secret-token"), true)
+
+    assert check_bearer_auth("", .None, true)
+    assert !check_bearer_auth("", .None, false)
+    assert check_bearer_auth("", .Some(""), true)
+    assert !check_bearer_auth("", .Some(""), false)
+}
+
+test "plan_tool_call validates all 8 tool schemas" {
+    assert plan_json("sync", "{}")? == Action.Sync { source: .None }
+    assert plan_json("sync", "{\"source\":\"feed_a\"}")? == Action.Sync { source: .Some("feed_a") }
+    assert plan_json("query", "{\"query\":\"launch\",\"limit\":5}")? == Action.Query { query: "launch", limit: 5 }
+    assert plan_json("brief", "{\"page\":\"main\",\"series\":\"daily\"}")? == Action.Brief {
+        page: "main",
+        series: "daily",
+        window_hours: .None,
+    }
+    assert plan_json("graph", "{\"tag\":\"alpha\"}")? == Action.Graph {
+        tag: "alpha",
+        window_hours: DEFAULT_GRAPH_WINDOW_HOURS,
+    }
+    assert plan_json("trends", "{\"tag\":\"alpha\",\"window_hours\":12}")? == Action.Trends {
+        tag: "alpha",
+        window_hours: 12,
+    }
+    assert plan_json("lint", "{\"text\":\"draft body\",\"page\":\"main\"}")? == Action.Lint {
+        text: "draft body",
+        page: .Some("main"),
+    }
+    assert plan_json("doctor", "{}")? == Action.Doctor
+    let c: Action = plan_json("content", "{\"action\":\"add\",\"page\":\"main\",\"series\":\"daily\",\"title\":\"T\",\"item_ids\":[\"1\",\"2\"]}")?
+    assert c is .Content { action: "add", .. }
+}
+
+test "formatters render BriefReport, GraphReport, TrendReport, LintReport, and DoctorReport" {
+    let brief = sieve.model.BriefReport {
+        page: "desk",
+        series: "daily",
+        tag: "core",
+        window_hours: 24,
+        clusters: [
+            sieve.model.StoryCluster {
+                cluster_id: 1,
+                lead_item_id: "i1",
+                lead_author: "alice",
+                lead_text: "Major release shipped",
+                lead_url: "https://example.org/1",
+                item_ids: ["i1", "i2"],
+                authors: ["alice", "bob"],
+                total_engagement: 420,
+                vip_mentions: 3,
+                has_active_partner: true,
+            },
+        ],
+        candidates: [],
+        debates: [],
+        trends: [
+            sieve.model.TrendTerm { term: "release", count: 9, unique_authors: 4, sample_item_ids: ["i1"] },
+        ],
+        excluded_already_covered: 2,
+        warning: .None,
+    }
+    let brief_md: str = format_brief_markdown(brief)
+    assert brief_md.contains("# Brief: desk / daily")
+    assert brief_md.contains("ACTIVE_PARTNER")
+    assert brief_md.contains("Major release shipped")
+
+    let graph = sieve.model.GraphReport {
+        tag: "core",
+        window_hours: 168,
+        nodes: 10,
+        edges: 25,
+        top_ranked: [
+            sieve.model.GraphRank {
+                handle: "alice",
+                score_bps: 8500,
+                in_degree: 12,
+                vip_in_degree: 4,
+                hop_distance: .Some(1),
+                is_known: true,
+                entity_type: "project",
+                partner_status: "active",
+                followers: 10000,
+            },
+        ],
+        discovered_new: [],
+        hop1_alpha: [],
+        hop2_alpha: [],
+        debates: [],
+    }
+    let graph_md: str = format_graph_markdown(graph)
+    assert graph_md.contains("# Attention Graph: core")
+    assert graph_md.contains("@alice")
+
+    let trends = sieve.model.TrendReport {
+        tag: "core",
+        window_hours: 24,
+        total_items: 50,
+        p50_engagement: 10,
+        p90_engagement: 80,
+        p95_engagement: 150,
+        terms: [
+            sieve.model.TrendTerm { term: "launch", count: 7, unique_authors: 5, sample_item_ids: ["i1"] },
+        ],
+        breakout_item_ids: ["i1"],
+    }
+    let trends_md: str = format_trends_markdown(trends)
+    assert trends_md.contains("# Trends: core")
+    assert trends_md.contains("**launch**")
+    assert trends_md.contains("p95: 150")
+
+    let lint = sieve.model.LintReport {
+        ok: false,
+        errors: 1,
+        warnings: 0,
+        issues: [
+            sieve.model.LintIssue { severity: "error", rule: "banned_word", line: 3, message: "forbidden term" },
+        ],
+    }
+    let lint_md: str = format_lint_markdown(lint)
+    assert lint_md.contains("# Lint: FAIL")
+    assert lint_md.contains("banned_word")
+
+    let doc = sieve.model.DoctorReport {
+        ok: true,
+        items_count: 100,
+        entities_count: 20,
+        edges_count: 45,
+        content_count: 5,
+        checks: [
+            sieve.model.DoctorCheck { name: "db", status: "ok", detail: "sqlite ready" },
+        ],
+    }
+    let doc_md: str = format_doctor_markdown(doc)
+    assert doc_md.contains("# Doctor: HEALTHY")
+    assert doc_md.contains("[ok] db: sqlite ready")
+}

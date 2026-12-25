@@ -1,0 +1,93 @@
+namespace sieve.ingest
+
+// Local Git repository ingestion via pure-Blood pkg/git.
+
+priv fn ingest_git_repo(
+    src: sieve.config.SourceConfig,
+    now_ns: i64,
+) -> Vec<sieve.model.Item> needs { std.sys.Env, std.sys.Fs } fails { IngestError } {
+    let repo_path: str = sieve.config.expand_tilde(src.target)
+    let repo: git.Repo = try {
+        git.open(repo_path)?
+    } catch {
+        std.sys.IoError { .. } => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "I/O error opening git repo: $repo_path",
+        },
+        _ => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "failed to open git repo: $repo_path",
+        },
+    }
+    let obj_store: git.object.Store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        std.sys.IoError { .. } => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "I/O error opening git object store: $repo_path",
+        },
+        _ => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "failed to open git object store: $repo_path",
+        },
+    }
+    let head: git.Oid = try {
+        git.rev.rev_parse(repo, mut obj_store, "HEAD")?
+    } catch {
+        std.sys.IoError { .. } => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "I/O error resolving HEAD in git repo: $repo_path",
+        },
+        _ => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "failed to resolve HEAD in git repo: $repo_path",
+        },
+    }
+    let limit: u64 = if src.limit == 0u64 { 20u64 } else { src.limit }
+    let walk: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: limit })
+    walk.push(head)
+    let commits: Vec<git.rev.Entry> = try {
+        walk.walk(mut obj_store)?
+    } catch {
+        std.sys.IoError { .. } => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "I/O error walking git commits in: $repo_path",
+        },
+        _ => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "failed to walk git commits in: $repo_path",
+        },
+    }
+
+    let items: Vec<sieve.model.Item> = Vec.with_capacity<sieve.model.Item>(commits.len())
+    for i in 0u64..commits.len() {
+        if commits.get_view(i) is .Some(entry) {
+            let hex: str = entry.oid.to_hex()
+            let author_name: str = entry.commit.author.name.clone()
+            let item = sieve.model.Item {
+                id: "git:${src.name}:$hex",
+                source_name: src.name.clone(),
+                kind: "git_repo",
+                tags: clone_tags(src.tags.view_of()),
+                author_handle: normalize_handle(author_name),
+                author_name,
+                title: entry.commit.summary.clone(),
+                text: entry.commit.message.clone(),
+                url: "",
+                quoted_id: .None,
+                retweeted_id: .None,
+                in_reply_to_id: .None,
+                likes: 0u64,
+                retweets: 0u64,
+                quotes: 0u64,
+                replies: 0u64,
+                views: 0u64,
+                created_at_epoch: entry.commit.author.timestamp,
+                ingested_at_ns: now_ns,
+                raw_json: "{}",
+            }
+            items.push(move item)
+        }
+    }
+    items
+}

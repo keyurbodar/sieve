@@ -1,0 +1,184 @@
+// Terminal-safe output rendering for Markdown, JSON, and compact formats.
+namespace sieve.cli
+
+/// Parses a format name from config; unknown names fall back to Markdown.
+pub fn format_from_name(name: str) -> OutputFormat {
+    if name == "json" { return .Json }
+    if name == "compact" { return .Compact }
+    .Markdown
+}
+
+/// Flattens `s` to one line with control characters blanked.
+pub fn one_line(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let blank: bool = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let is_c1: bool = c == 0xc2 && i + 1 < raw.len() && raw[i + 1] < 0xa0
+        if c <= ' ' || c == 0x7f || is_c1 {
+            if !blank { out.push_byte(' ') }
+            blank = true
+            i += if is_c1 { 2 } else { 1 }
+        } else {
+            out.push_byte(c)
+            blank = false
+            i += 1
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Removes terminal control characters while keeping newlines and tabs.
+pub fn strip_controls(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == 0xc2 && i + 1 < raw.len() && raw[i + 1] < 0xa0 {
+            i += 2
+            continue
+        }
+        if (c >= ' ' && c != 0x7f) || c == '\n' || c == '\t' { out.push_byte(c) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Truncates `s` on a UTF-8 character boundary.
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    "${s[0..s.floor_char_boundary(max_bytes)]}..."
+}
+
+pub fn format_items(items: Vec<sieve.model.Item>, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_items_markdown(items),
+        .Json => if pretty {
+            std.json.encode_pretty<Vec<sieve.model.Item>>(items)
+        } else {
+            std.json.encode<Vec<sieve.model.Item>>(items)
+        },
+        .Compact => {
+            if items.is_empty() { return "No items found.\n" }
+            let out: str = ""
+            for it in items {
+                out.push("${it.id}  @${one_line(it.author_handle)}  ${one_line(it.source_name)}  ${truncate_text(one_line(it.text), 120)}  likes:${it.likes} rt:${it.retweets}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_content(items: Vec<sieve.model.ContentItem>, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_content_markdown(items),
+        .Json => if pretty {
+            std.json.encode_pretty<Vec<sieve.model.ContentItem>>(items)
+        } else {
+            std.json.encode<Vec<sieve.model.ContentItem>>(items)
+        },
+        .Compact => {
+            if items.is_empty() { return "No content items found.\n" }
+            let out: str = ""
+            for c in items {
+                out.push("${c.id}  [${c.status}]  ${c.page}/${c.series}  ${truncate_text(one_line(c.title), 100)}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_brief(r: sieve.model.BriefReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_brief_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.BriefReport>(r)
+        } else {
+            std.json.encode<sieve.model.BriefReport>(r)
+        },
+        .Compact => {
+            let out: str = "brief ${r.page}/${r.series} tag=${r.tag} window=${r.window_hours}h clusters=${r.clusters.len()} candidates=${r.candidates.len()} debates=${r.debates.len()} excluded=${r.excluded_already_covered}\n"
+            for c in r.clusters {
+                out.push("#${c.cluster_id}  @${one_line(c.lead_author)}  eng=${c.total_engagement}  vip=${c.vip_mentions}  ${truncate_text(one_line(c.lead_text), 100)}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_graph(r: sieve.model.GraphReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_graph_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.GraphReport>(r)
+        } else {
+            std.json.encode<sieve.model.GraphReport>(r)
+        },
+        .Compact => {
+            let out: str = "graph tag=${r.tag} window=${r.window_hours}h nodes=${r.nodes} edges=${r.edges} top=${r.top_ranked.len()} new=${r.discovered_new.len()} hop2=${r.hop2_alpha.len()} debates=${r.debates.len()}\n"
+            for rank in r.top_ranked {
+                out.push("@${rank.handle}  score=${rank.score_bps}bps  in=${rank.in_degree}  vip=${rank.vip_in_degree}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_trends(r: sieve.model.TrendReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_trends_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.TrendReport>(r)
+        } else {
+            std.json.encode<sieve.model.TrendReport>(r)
+        },
+        .Compact => {
+            let out: str = "trends tag=${r.tag} window=${r.window_hours}h items=${r.total_items} p50=${r.p50_engagement} p90=${r.p90_engagement} p95=${r.p95_engagement}\n"
+            for t in r.terms {
+                out.push("${t.term}  count=${t.count}  authors=${t.unique_authors}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_lint(r: sieve.model.LintReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_lint_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.LintReport>(r)
+        } else {
+            std.json.encode<sieve.model.LintReport>(r)
+        },
+        .Compact => {
+            let status: str = if r.ok { "PASS" } else { "FAIL" }
+            let out: str = "lint $status errors=${r.errors} warnings=${r.warnings}\n"
+            for issue in r.issues {
+                out.push("${issue.severity}  L${issue.line}  ${issue.rule}  ${one_line(issue.message)}\n")
+            }
+            out
+        },
+    }
+}
+
+pub fn format_doctor(r: sieve.model.DoctorReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_doctor_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.DoctorReport>(r)
+        } else {
+            std.json.encode<sieve.model.DoctorReport>(r)
+        },
+        .Compact => {
+            let status: str = if r.ok { "HEALTHY" } else { "DEGRADED" }
+            let out: str = "doctor $status items=${r.items_count} entities=${r.entities_count} edges=${r.edges_count} content=${r.content_count}\n"
+            for chk in r.checks {
+                out.push("[${chk.status}]  ${chk.name}  ${one_line(chk.detail)}\n")
+            }
+            out
+        },
+    }
+}

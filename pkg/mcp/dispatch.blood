@@ -1,0 +1,380 @@
+// Executes validated MCP tool actions against `sieve.store.Store` and `sieve.config.SieveConfig`.
+namespace sieve.mcp
+
+priv fn resolve_lint_rules(
+    cfg: sieve.config.SieveConfig,
+    page: Option<str>,
+) -> sieve.config.LintRulesConfig needs { std.sys.Env, std.sys.Fs } fails { sieve.config.ConfigError } {
+    if page is .Some(page_name) {
+        if sieve.config.find_page(cfg, page_name) is .Some(p) {
+            if p.rules_file is .Some(rf) && !rf.trim().is_empty() {
+                return sieve.config.load_lint_rules(.Some(rf.clone()))?
+            }
+        }
+    }
+    sieve.config.load_lint_rules(cfg.lint_rules_file.clone())?
+}
+
+priv fn format_sync_outcomes(outcomes: [sieve.ingest.IngestOutcome]) -> str {
+    if outcomes.len() == 0 { return "No enabled sources synced.\n" }
+    let out: str = "# Sync Complete (${outcomes.len()} sources)\n"
+    for i in 0..outcomes.len() {
+        let o: view sieve.ingest.IngestOutcome = outcomes[i]
+        out.push("- **${o.source_name}**: fetched ${o.items_fetched} · added ${o.items_added} · edges ${o.edges_added} · entities ${o.entities_updated}\n")
+    }
+    out
+}
+
+priv fn run_content_action(
+    mut store: sieve.store.Store,
+    action: str,
+    id: Option<str>,
+    page: Option<str>,
+    series: Option<str>,
+    title: Option<str>,
+    body: Option<str>,
+    url: Option<str>,
+    item_ids: Vec<str>,
+    handles: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { sieve.store.StoreError } {
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    if action == "list" {
+        let items: Vec<sieve.model.ContentItem> = sieve.store.list_content(mut store, page, .None, 100u64)?
+        return format_content_markdown(items)
+    }
+    if action == "add" {
+        let p: str = page.clone() ?? ""
+        let s: str = series.clone() ?? ""
+        let t: str = title.clone() ?? ""
+        if p.is_empty() || s.is_empty() || t.is_empty() {
+            return "error: content add requires page, series, and title"
+        }
+        let cid: str = match id {
+            .Some(v) => v.clone(),
+            .None => "c_$now_ns",
+        }
+        let item = sieve.model.ContentItem {
+            id: cid.clone(),
+            page: p,
+            series: s,
+            status: "draft",
+            title: t,
+            body: body.clone() ?? "",
+            published_url: url.clone(),
+            covered_item_ids: item_ids.clone(),
+            covered_handles: handles.clone(),
+            created_at_ns: now_ns,
+            updated_at_ns: now_ns,
+        }
+        sieve.store.save_content(mut store, item)?
+        return "Saved content item $cid (status: draft)\n"
+    }
+    let .Some(cid) = id else {
+        return "error: content $action requires id"
+    }
+    let next_status: str = if action == "approve" {
+        "approved"
+    } else if action == "publish" {
+        "published"
+    } else {
+        "rejected"
+    }
+    let pub_url: Option<str> = if action == "publish" { url } else { .None }
+    let updated: bool = sieve.store.update_content_status(mut store, cid, next_status, pub_url, now_ns)?
+    if updated {
+        "Updated content item $cid -> $next_status\n"
+    } else {
+        "Content item $cid not found\n"
+    }
+}
+
+priv fn run_mcp_ingest_hooks(
+    cfg: sieve.config.SieveConfig,
+    outcomes: [sieve.ingest.IngestOutcome],
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let notes: str = ""
+    for i in 0u64..outcomes.len() {
+        let o: view sieve.ingest.IngestOutcome = outcomes[i]
+        if o.fetched_items.is_empty() { continue }
+        let .Some(src) = sieve.config.find_source(cfg, o.source_name) else { continue }
+        let .Some(script_path) = src.on_ingest else { continue }
+        if script_path.trim().is_empty() { continue }
+        let resolved: str = sieve.config.expand_tilde(script_path)
+        let script_src: str = try {
+            std.sys.Fs.read_text(resolved)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let alerts: Vec<sieve.rules.HookAlert> = try {
+            sieve.rules.run_ingest_hook(script_src, src.name, o.fetched_items.view_of())?
+        } catch {
+            _ => continue,
+        }
+        for alert in alerts {
+            notes.push("\n- [alert:${alert.topic}] ${alert.message}")
+        }
+    }
+    notes
+}
+
+priv fn run_action(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    action: Action,
+) -> (str, bool) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let now_epoch: i64 = now_ns / 1_000_000_000i64
+    match action {
+        .Sync { source } => {
+            if source is .Some(name) {
+                let .Some(src) = sieve.config.find_source(cfg, name) else {
+                    return ("unknown source: $name", true)
+                }
+                try {
+                    let outcome: sieve.ingest.IngestOutcome = sieve.ingest.sync_source(mut store, cfg, src)?
+                    let outcomes: Vec<sieve.ingest.IngestOutcome> = [outcome]
+                    let alerts_md: str = run_mcp_ingest_hooks(cfg, outcomes.view_of())
+                    let out: str = format_sync_outcomes(outcomes)
+                    if !alerts_md.is_empty() {
+                        out.push("\n## Hook Alerts")
+                        out.push(alerts_md)
+                        out.push("\n")
+                    }
+                    (out, false)
+                } catch {
+                    e => ("sync failed: $e", true),
+                }
+            } else {
+                let outcomes: Vec<sieve.ingest.IngestOutcome> = sieve.ingest.sync_all(mut store, cfg)
+                let alerts_md: str = run_mcp_ingest_hooks(cfg, outcomes.view_of())
+                let out: str = format_sync_outcomes(outcomes)
+                if !alerts_md.is_empty() {
+                    out.push("\n## Hook Alerts")
+                    out.push(alerts_md)
+                    out.push("\n")
+                }
+                (out, false)
+            }
+        },
+        .Query { query, limit } => {
+            try {
+                let items: Vec<sieve.model.Item> = sieve.store.search_fts(mut store, query, limit)?
+                (format_items_markdown(items), false)
+            } catch {
+                e => ("query failed: $e", true),
+            }
+        },
+        .Brief { page, series, window_hours } => {
+            try {
+                let report: sieve.model.BriefReport = sieve.intel.generate_brief(
+                    mut store,
+                    cfg,
+                    page,
+                    series,
+                    window_hours,
+                    now_ns,
+                )?
+                (format_brief_markdown(report), false)
+            } catch {
+                e => ("brief failed: $e", true),
+            }
+        },
+        .Graph { tag, window_hours } => {
+            try {
+                let report: sieve.model.GraphReport = sieve.intel.analyze_graph(
+                    mut store,
+                    tag,
+                    window_hours,
+                    now_epoch,
+                )?
+                (format_graph_markdown(report), false)
+            } catch {
+                e => ("graph failed: $e", true),
+            }
+        },
+        .Trends { tag, window_hours } => {
+            try {
+                let report: sieve.model.TrendReport = sieve.intel.analyze_trends(
+                    mut store,
+                    tag,
+                    window_hours,
+                    now_epoch,
+                )?
+                (format_trends_markdown(report), false)
+            } catch {
+                e => ("trends failed: $e", true),
+            }
+        },
+        .Content { action: act, id, page, series, title, body, url, item_ids, handles } => {
+            try {
+                let text: str = run_content_action(
+                    mut store,
+                    act,
+                    id,
+                    page,
+                    series,
+                    title,
+                    body,
+                    url,
+                    item_ids,
+                    handles,
+                )?
+                let is_err: bool = text.starts_with("error:")
+                (text, is_err)
+            } catch {
+                e => ("content failed: $e", true),
+            }
+        },
+        .Lint { text, page } => {
+            try {
+                let rules: sieve.config.LintRulesConfig = resolve_lint_rules(cfg, page)?
+                let blacklist: Vec<str> = sieve.store.blacklisted_handles(mut store)?
+                let report: sieve.model.LintReport = sieve.rules.lint_text(text, rules, blacklist)?
+                (format_lint_markdown(report), !report.ok)
+            } catch {
+                sieve.config.ConfigError.Io { message, .. } => ("lint config error: $message", true),
+                sieve.config.ConfigError.Parse { message, .. } => ("lint config parse error: $message", true),
+                sieve.config.ConfigError.Invalid { message, .. } => ("lint config invalid: $message", true),
+                sieve.store.StoreError.Open { message, .. } => ("lint store error: $message", true),
+                sieve.store.StoreError.Query { message, .. } => ("lint store query error: $message", true),
+                sieve.rules.RulesError.Regex { message, .. } => ("lint regex error: $message", true),
+                sieve.rules.RulesError.Lua { message } => ("lint lua error: $message", true),
+                sieve.rules.RulesError.Cron { message, .. } => ("lint cron error: $message", true),
+                sieve.rules.RulesError.Store { message } => ("lint store error: $message", true),
+            }
+        },
+        .Doctor => {
+            let report: sieve.model.DoctorReport = sieve.doctor.run_doctor(mut store, cfg, now_ns)
+            (format_doctor_markdown(report), !report.ok)
+        },
+    }
+}
+
+priv fn prepare_tool_call(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    params: ToolCallParams,
+) -> Prepared needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let arguments: std.json.Value = match params.arguments {
+        .Some(v) => v.clone(),
+        .None => std.json.Value.Null,
+    }
+    let planned: Result<Action, PlanError> = try plan_tool_call(params.name, arguments)
+    match planned {
+        .Ok(action) => {
+            let (text, is_error) = run_action(mut store, cfg, action)
+            Prepared.Done { json: tool_result_json(text, is_error) }
+        },
+        .Err(.UnknownTool { name }) =>
+            Prepared.Failed { code: jsonrpc.ERR_INVALID_PARAMS, message: "unknown tool: $name" },
+        .Err(.BadArguments { message }) => Prepared.Done { json: tool_result_json(message, true) },
+    }
+}
+
+priv fn prepare_request(
+    mut session: Session,
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    request: jsonrpc.Request,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if request.method == "tools/call" {
+        let params: Option<ToolCallParams> = try {
+            .Some(request.decode_params<ToolCallParams>()?)
+        } catch {
+            jsonrpc.RpcError { .. } => .None,
+        }
+        let answer: Prepared = match params {
+            .Some(p) => prepare_tool_call(mut store, cfg, p),
+            .None => Prepared.Failed { code: jsonrpc.ERR_INVALID_PARAMS, message: "invalid params" },
+        }
+        session.queue(answer)
+    }
+}
+
+priv fn prepare_payload(
+    mut session: Session,
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    payload: [u8],
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let incoming: Option<jsonrpc.Incoming> = try {
+        .Some(jsonrpc.parse_incoming_bytes(payload)?)
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+    let items: Vec<jsonrpc.IncomingItem> = match incoming {
+        .Some(.Single { item }) => [item.clone()],
+        .Some(.Batch { items }) => items.clone(),
+        .None => [],
+    }
+    for item in items {
+        if item is .Request { request } {
+            prepare_request(mut session, mut store, cfg, request)
+        }
+    }
+}
+
+/// Handles one JSON-RPC payload end to end, appending the response to `out`.
+pub fn handle_message(
+    mut session: Session,
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    prepare_payload(mut session, mut store, cfg, payload)
+    session.respond(payload, mut out)
+}
+
+/// The ID of `payload` when it is a single request.
+pub fn request_id(payload: [u8]) -> Option<jsonrpc.Id> {
+    try {
+        let view: jsonrpc.RequestView = jsonrpc.parse_request_view(payload)?
+        match view.id {
+            .Some(id) => .Some(id.to_id()?),
+            .None => .None,
+        }
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+}
+
+/// Whether `payload` is a single JSON-RPC notification.
+pub fn is_notification(payload: [u8]) -> bool {
+    try {
+        jsonrpc.parse_request_view(payload)?.is_notification()
+    } catch {
+        jsonrpc.Error { .. } => false,
+    }
+}

@@ -1,0 +1,15 @@
+// `sieve.cli`: command-line interface and daemon runner for Sieve.
+//
+// - `args.blood`: typed CLI arguments derived via `cli.Command`.
+// - `output.blood`: Markdown, JSON, and compact renderers with terminal sanitization.
+// - `run.blood`: command dispatch, daemon loop with config hot-reload, and MCP launch.
+namespace sieve.cli
+
+/// Why a CLI command stopped.
+@derive(Eq, Show)
+pub enum CliError {
+    /// Invalid command line usage. Exits 2.
+    BadUsage { message: str },
+    /// Command execution or verification failed. Exits 1.
+    Failed { message: str },
+}

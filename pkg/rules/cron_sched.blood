@@ -1,0 +1,49 @@
+namespace sieve.rules
+
+pub fn is_source_due(cron_expr: str, last_run_ns: i64, now_ns: i64) -> bool fails { RulesError } {
+    let sched: schedule.CronSchedule = match try schedule.CronSchedule.parse(cron_expr) {
+        .Ok(s) => s,
+        .Err(err) => fail RulesError.Cron {
+            expr: cron_expr.clone(),
+            message: std.text.show<schedule.CronError>(err),
+        },
+    }
+    if last_run_ns <= 0i64 {
+        return true
+    }
+    if sched.next_after_utc(last_run_ns) is .Some(next_ns) {
+        next_ns <= now_ns
+    } else {
+        false
+    }
+}
+
+pub fn due_sources(
+    cfg: sieve.config.SieveConfig,
+    runs: [sieve.model.SourceRun],
+    now_ns: i64,
+) -> Vec<sieve.config.SourceConfig> {
+    let latest_run_ns: Map<str, i64> = Map.new<str, i64>()
+    for i in 0u64..runs.len() {
+        let r: sieve.model.SourceRun = runs[i].clone()
+        let ts: i64 = if r.finished_at_ns > 0i64 { r.finished_at_ns } else { r.started_at_ns }
+        let prev: i64 = latest_run_ns.lookup(r.source_name) ?? 0i64
+        if ts > prev {
+            latest_run_ns.insert(r.source_name, ts)
+        }
+    }
+
+    let due: Vec<sieve.config.SourceConfig> = []
+    for i in 0u64..cfg.sources.len() {
+        let src: sieve.config.SourceConfig = cfg.sources[i].clone()
+        if !src.enabled || src.cron.trim().is_empty() {
+            continue
+        }
+        let last_ns: i64 = latest_run_ns.lookup(src.name) ?? 0i64
+        let is_due: bool = (try is_source_due(src.cron, last_ns, now_ns)).ok() ?? false
+        if is_due {
+            due.push(move src)
+        }
+    }
+    due
+}

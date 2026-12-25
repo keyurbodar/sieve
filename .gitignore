@@ -1,0 +1,7 @@
+.blood/
+*.db
+*.db-wal
+*.db-shm
+/sieve
+target/
+scratch/

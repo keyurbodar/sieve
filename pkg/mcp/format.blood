@@ -1,0 +1,200 @@
+// Token-efficient Markdown formatters for Sieve reports, shared by MCP and CLI.
+namespace sieve.mcp
+
+priv fn push_line(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+priv fn compact_snippet(s: str, max_bytes: u64) -> str {
+    let flat: str = s.replace("\r", " ").replace("\n", " ").trim()
+    if flat.len() <= max_bytes { return flat }
+    "${flat[0..flat.floor_char_boundary(max_bytes)]}..."
+}
+
+/// Renders search or query items as Markdown.
+pub fn format_items_markdown(items: [sieve.model.Item]) -> str {
+    if items.len() == 0 { return "No items found.\n" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + items.len() * 256)
+    push_line(mut out, "# Items (${items.len()})")
+    for i in 0..items.len() {
+        let it: view sieve.model.Item = items[i]
+        out.push_byte('\n')
+        let head: str = "### ${it.id} · @${it.author_handle} · ${it.source_name}"
+        if !it.kind.is_empty() { head.push(" (${it.kind})") }
+        push_line(mut out, head)
+        if !it.title.is_empty() { push_line(mut out, "**${it.title}**") }
+        if !it.url.is_empty() { push_line(mut out, it.url) }
+        if !it.text.is_empty() { push_line(mut out, compact_snippet(it.text, 400)) }
+        push_line(
+            mut out,
+            "likes ${it.likes} · retweets ${it.retweets} · quotes ${it.quotes} · replies ${it.replies} · views ${it.views}",
+        )
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders editorial content ledger items as Markdown.
+pub fn format_content_markdown(items: [sieve.model.ContentItem]) -> str {
+    if items.len() == 0 { return "No content items found.\n" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + items.len() * 192)
+    push_line(mut out, "# Content Ledger (${items.len()})")
+    for i in 0..items.len() {
+        let c: view sieve.model.ContentItem = items[i]
+        let line: str = "- **${c.id}** [${c.status}] ${c.page}/${c.series}"
+        if !c.title.is_empty() { line.push(" — ${compact_snippet(c.title, 120)}") }
+        if c.published_url is .Some(u) && !u.is_empty() { line.push(" ($u)") }
+        push_line(mut out, line)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_rank_list(mut out: std.bytes.Bytes, heading: str, ranks: [sieve.model.GraphRank]) {
+    if ranks.len() == 0 { return }
+    out.push_byte('\n')
+    push_line(mut out, "## $heading (${ranks.len()})")
+    for i in 0..ranks.len() {
+        let r: view sieve.model.GraphRank = ranks[i]
+        let line: str = "- @${r.handle} · score ${r.score_bps}bps · in ${r.in_degree} · vip_in ${r.vip_in_degree}"
+        if r.hop_distance is .Some(h) { line.push(" · hop $h") }
+        if !r.is_known { line.push(" · NEW") }
+        if !r.entity_type.is_empty() { line.push(" · ${r.entity_type}") }
+        if !r.partner_status.is_empty() { line.push(" · partner:${r.partner_status}") }
+        if r.followers > 0 { line.push(" · followers ${r.followers}") }
+        push_line(mut out, line)
+    }
+}
+
+priv fn push_debates(mut out: std.bytes.Bytes, debates: [sieve.model.DebateCluster]) {
+    if debates.len() == 0 { return }
+    out.push_byte('\n')
+    push_line(mut out, "## Debates (${debates.len()})")
+    for i in 0..debates.len() {
+        let d: view sieve.model.DebateCluster = debates[i]
+        let line: str = "- ${std.text.join(d.handles, ", ")} · ${d.edge_count} edges"
+        if !d.sample_item_ids.is_empty() {
+            line.push(" · items: ${std.text.join(d.sample_item_ids, ", ")}")
+        }
+        push_line(mut out, line)
+    }
+}
+
+/// Renders a `BriefReport` editorial dossier as Markdown.
+pub fn format_brief_markdown(r: sieve.model.BriefReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    push_line(mut out, "# Brief: ${r.page} / ${r.series}")
+    push_line(
+        mut out,
+        "tag: ${r.tag} · window: ${r.window_hours}h · clusters: ${r.clusters.len()} · excluded_covered: ${r.excluded_already_covered}",
+    )
+    if r.warning is .Some(w) && !w.is_empty() {
+        push_line(mut out, "warning: $w")
+    }
+    out.push_byte('\n')
+    push_line(mut out, "## Story Clusters (${r.clusters.len()})")
+    if r.clusters.is_empty() {
+        push_line(mut out, "No uncovered story clusters in window.")
+    } else {
+        for i in 0..r.clusters.len() {
+            let c: view sieve.model.StoryCluster = r.clusters[i]
+            let partner_tag: str = if c.has_active_partner { " · ACTIVE_PARTNER" } else { "" }
+            push_line(
+                mut out,
+                "### Cluster #${c.cluster_id} · @${c.lead_author} · eng ${c.total_engagement} · vip ${c.vip_mentions}$partner_tag",
+            )
+            if !c.lead_url.is_empty() { push_line(mut out, c.lead_url) }
+            push_line(mut out, compact_snippet(c.lead_text, 280))
+            push_line(
+                mut out,
+                "items (${c.item_ids.len()}): ${std.text.join(c.item_ids, ", ")} · authors: ${std.text.join(c.authors, ", ")}",
+            )
+        }
+    }
+    push_rank_list(mut out, "Candidates", r.candidates)
+    push_debates(mut out, r.debates)
+    if !r.trends.is_empty() {
+        out.push_byte('\n')
+        push_line(mut out, "## Surging Terms (${r.trends.len()})")
+        for i in 0..r.trends.len() {
+            let t: view sieve.model.TrendTerm = r.trends[i]
+            push_line(mut out, "- ${t.term}: count ${t.count} · authors ${t.unique_authors}")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a `GraphReport` as Markdown.
+pub fn format_graph_markdown(r: sieve.model.GraphReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    push_line(mut out, "# Attention Graph: ${r.tag}")
+    push_line(mut out, "window: ${r.window_hours}h · nodes: ${r.nodes} · edges: ${r.edges}")
+    push_rank_list(mut out, "Top Ranked", r.top_ranked)
+    push_rank_list(mut out, "Discovered New", r.discovered_new)
+    push_rank_list(mut out, "1-Hop Alpha", r.hop1_alpha)
+    push_rank_list(mut out, "2-Hop Alpha", r.hop2_alpha)
+    push_debates(mut out, r.debates)
+    out.to_str() ?? ""
+}
+
+/// Renders a `TrendReport` as Markdown.
+pub fn format_trends_markdown(r: sieve.model.TrendReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    push_line(mut out, "# Trends: ${r.tag}")
+    push_line(
+        mut out,
+        "window: ${r.window_hours}h · items: ${r.total_items} · p50: ${r.p50_engagement} · p90: ${r.p90_engagement} · p95: ${r.p95_engagement}",
+    )
+    out.push_byte('\n')
+    push_line(mut out, "## Surging Terms (${r.terms.len()})")
+    if r.terms.is_empty() {
+        push_line(mut out, "No surging terms detected.")
+    } else {
+        for i in 0..r.terms.len() {
+            let t: view sieve.model.TrendTerm = r.terms[i]
+            let line: str = "- **${t.term}** · count ${t.count} · authors ${t.unique_authors}"
+            if !t.sample_item_ids.is_empty() {
+                line.push(" · items: ${std.text.join(t.sample_item_ids, ", ")}")
+            }
+            push_line(mut out, line)
+        }
+    }
+    if !r.breakout_item_ids.is_empty() {
+        out.push_byte('\n')
+        push_line(mut out, "## Breakout Items (${r.breakout_item_ids.len()})")
+        push_line(mut out, std.text.join(r.breakout_item_ids, ", "))
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a `LintReport` as Markdown.
+pub fn format_lint_markdown(r: sieve.model.LintReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let status: str = if r.ok { "PASS" } else { "FAIL" }
+    push_line(mut out, "# Lint: $status (errors: ${r.errors}, warnings: ${r.warnings})")
+    if r.issues.is_empty() {
+        push_line(mut out, "No issues found.")
+    } else {
+        for i in 0..r.issues.len() {
+            let issue: view sieve.model.LintIssue = r.issues[i]
+            push_line(mut out, "- [${issue.severity}] line ${issue.line} (${issue.rule}): ${issue.message}")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a `DoctorReport` as Markdown.
+pub fn format_doctor_markdown(r: sieve.model.DoctorReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let status: str = if r.ok { "HEALTHY" } else { "DEGRADED" }
+    push_line(mut out, "# Doctor: $status")
+    push_line(
+        mut out,
+        "items: ${r.items_count} · entities: ${r.entities_count} · edges: ${r.edges_count} · content: ${r.content_count}",
+    )
+    out.push_byte('\n')
+    for i in 0..r.checks.len() {
+        let chk: view sieve.model.DoctorCheck = r.checks[i]
+        push_line(mut out, "- [${chk.status}] ${chk.name}: ${chk.detail}")
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,268 @@
+namespace sieve.ingest
+
+// Pure parser for leech's FeedResult JSON output -> Items, MetricSnapshots, directed Edges, and Entities.
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn doc_opt_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if v.as_str() is .Some(s) {
+            if s.is_empty() { .None } else { .Some(s) }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn doc_u64(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+}
+
+priv fn doc_i64(node: std.json.DocNode, key: str) -> i64 {
+    if node.get(key) is .Some(v) {
+        v.as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+}
+
+priv fn doc_raw_json(node: std.json.DocNode) -> str {
+    try {
+        std.text.from_utf8_slice(node.raw_bytes())?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+pub fn parse_leech_feed_json(
+    json_body: str,
+    src: sieve.config.SourceConfig,
+    now_ns: i64,
+) -> (Vec<sieve.model.Item>, Vec<sieve.model.MetricSnapshot>, Vec<sieve.model.Edge>, Vec<sieve.model.Entity>) fails { IngestError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(json_body)?
+    } catch {
+        e => fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "invalid leech JSON: ${e.format()}",
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail IngestError.Parse {
+            source: src.name.clone(),
+            message: "expected top-level JSON object from leech",
+        }
+    }
+
+    let items: Vec<sieve.model.Item> = []
+    let snaps: Vec<sieve.model.MetricSnapshot> = []
+    let edges: Vec<sieve.model.Edge> = []
+    let entities: Vec<sieve.model.Entity> = []
+
+    // First pass over posts: index post_id -> normalized author handle for quote/rt edge resolution.
+    let post_authors: Map<str, str> = Map.new<str, str>()
+    if root.get("posts") is .Some(posts_node) {
+        if posts_node.is_array() {
+            let it = posts_node.elems()
+            while it.next(posts_node) is .Some(post) {
+                let pid: str = doc_str(post, "id")
+                let handle: str = normalize_handle(doc_str(post, "author_handle"))
+                if !pid.is_empty() && !handle.is_empty() {
+                    post_authors.insert(pid, handle)
+                }
+            }
+        }
+    }
+
+    let base_weight: u32 = if src.weight == 0u32 { 1u32 } else { src.weight }
+
+    // Second pass over posts: emit Items, MetricSnapshots, and directed Edges.
+    if root.get("posts") is .Some(posts_node) {
+        if posts_node.is_array() {
+            let it = posts_node.elems()
+            while it.next(posts_node) is .Some(post) {
+                let id: str = doc_str(post, "id")
+                if id.is_empty() {
+                    continue
+                }
+                let author_handle: str = normalize_handle(doc_str(post, "author_handle"))
+                let author_name: str = doc_str(post, "author_name")
+                let text: str = doc_str(post, "text")
+                let title: str = ""
+                if post.get("article") is .Some(art) {
+                    if art.is_object() {
+                        title = doc_str(art, "title")
+                        let md: str = doc_str(art, "markdown")
+                        if text.is_empty() && !md.is_empty() {
+                            text = md
+                        }
+                    }
+                }
+                let created_at_epoch: i64 = doc_i64(post, "created_at_epoch")
+                let quoted_id: Option<str> = doc_opt_str(post, "quoted_id")
+                let retweeted_id: Option<str> = doc_opt_str(post, "retweeted_id")
+                let in_reply_to_id: Option<str> = doc_opt_str(post, "in_reply_to_id")
+
+                let likes: u64 = 0u64
+                let retweets: u64 = 0u64
+                let quotes: u64 = 0u64
+                let replies: u64 = 0u64
+                let views: u64 = 0u64
+                if post.get("metrics") is .Some(m) {
+                    if m.is_object() {
+                        likes = doc_u64(m, "likes")
+                        retweets = doc_u64(m, "retweets")
+                        quotes = doc_u64(m, "quotes")
+                        replies = doc_u64(m, "replies")
+                        views = doc_u64(m, "views")
+                    }
+                }
+
+                let explicit_url: str = doc_str(post, "url")
+                let url: str = if !explicit_url.is_empty() {
+                    explicit_url
+                } else if !author_handle.is_empty() {
+                    "https://x.com/$author_handle/status/$id"
+                } else {
+                    ""
+                }
+
+                let item = sieve.model.Item {
+                    id: id.clone(),
+                    source_name: src.name.clone(),
+                    kind: src.kind.clone(),
+                    tags: clone_tags(src.tags.view_of()),
+                    author_handle: author_handle.clone(),
+                    author_name,
+                    title,
+                    text,
+                    url,
+                    quoted_id: quoted_id.clone(),
+                    retweeted_id: retweeted_id.clone(),
+                    in_reply_to_id,
+                    likes,
+                    retweets,
+                    quotes,
+                    replies,
+                    views,
+                    created_at_epoch,
+                    ingested_at_ns: now_ns,
+                    raw_json: doc_raw_json(post),
+                }
+                items.push(move item)
+
+                let snap = sieve.model.MetricSnapshot {
+                    item_id: id.clone(),
+                    likes,
+                    retweets,
+                    quotes,
+                    replies,
+                    views,
+                    captured_at_ns: now_ns,
+                }
+                snaps.push(move snap)
+
+                if !author_handle.is_empty() {
+                    if quoted_id is .Some(qid) {
+                        if post_authors.lookup(qid) is .Some(dst) {
+                            if dst != author_handle {
+                                edges.push(sieve.model.Edge {
+                                    src_handle: author_handle.clone(),
+                                    dst_handle: dst,
+                                    kind: "quote",
+                                    weight: 3u32 * base_weight,
+                                    item_id: id.clone(),
+                                    tags: clone_tags(src.tags.view_of()),
+                                    created_at_epoch,
+                                })
+                            }
+                        }
+                    }
+                    if retweeted_id is .Some(rid) {
+                        if post_authors.lookup(rid) is .Some(dst) {
+                            if dst != author_handle {
+                                edges.push(sieve.model.Edge {
+                                    src_handle: author_handle.clone(),
+                                    dst_handle: dst,
+                                    kind: "rt",
+                                    weight: 2u32 * base_weight,
+                                    item_id: id.clone(),
+                                    tags: clone_tags(src.tags.view_of()),
+                                    created_at_epoch,
+                                })
+                            }
+                        }
+                    }
+                    if post.get("mentions") is .Some(mentions_node) {
+                        if mentions_node.is_array() {
+                            let mit = mentions_node.elems()
+                            while mit.next(mentions_node) is .Some(mnode) {
+                                if mnode.as_str() is .Some(raw_m) {
+                                    let dst: str = normalize_handle(raw_m)
+                                    if !dst.is_empty() && dst != author_handle {
+                                        edges.push(sieve.model.Edge {
+                                            src_handle: author_handle.clone(),
+                                            dst_handle: dst,
+                                            kind: "mention",
+                                            weight: base_weight,
+                                            item_id: id.clone(),
+                                            tags: clone_tags(src.tags.view_of()),
+                                            created_at_epoch,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse users array into Entity upserts.
+    if root.get("users") is .Some(users_node) {
+        if users_node.is_array() {
+            let uit = users_node.elems()
+            while uit.next(users_node) is .Some(user) {
+                let handle: str = normalize_handle(doc_str(user, "handle"))
+                if handle.is_empty() {
+                    continue
+                }
+                let ent = sieve.model.Entity {
+                    handle,
+                    name: doc_str(user, "name"),
+                    tags: clone_tags(src.tags.view_of()),
+                    entity_type: "account",
+                    is_native: false,
+                    is_vip: false,
+                    is_official: false,
+                    partner_status: "none",
+                    followers: doc_u64(user, "followers_count"),
+                    median_views: 0u64,
+                    median_likes: 0u64,
+                    notes: doc_str(user, "bio"),
+                    updated_at_ns: now_ns,
+                }
+                entities.push(move ent)
+            }
+        }
+    }
+
+    (items, snaps, edges, entities)
+}

@@ -1,0 +1,214 @@
+namespace sieve.rules
+
+priv fn mk_test_item(id: str, author: str, text: str, likes: u64) -> sieve.model.Item {
+    sieve.model.Item {
+        id: id.clone(),
+        source_name: "feed_1",
+        kind: "post",
+        tags: ["eco"],
+        author_handle: author.clone(),
+        author_name: author.clone(),
+        title: "",
+        text: text.clone(),
+        url: "",
+        quoted_id: .None,
+        retweeted_id: .None,
+        in_reply_to_id: .None,
+        likes,
+        retweets: 0u64,
+        quotes: 0u64,
+        replies: 0u64,
+        views: likes * 10u64,
+        created_at_epoch: 1_700_000_000i64,
+        ingested_at_ns: 1_700_000_000_000_000_000i64,
+        raw_json: "{}",
+    }
+}
+
+test "lint_text passes clean copy and catches all configured rules" {
+    let rules: sieve.config.LintRulesConfig = sieve.config.LintRulesConfig {
+        banned_substrings: ["guaranteed 100x"],
+        banned_regexes: [
+            sieve.config.LintRuleEntry {
+                name: "no_rocket_hype",
+                pattern: "(?i)to the moon",
+                severity: "error",
+                message: "Avoid hype clichés",
+            },
+            sieve.config.LintRuleEntry {
+                name: "soft_warn",
+                pattern: "TBD",
+                severity: "warning",
+                message: "Replace placeholder",
+            },
+        ],
+        max_handle_repeats: 2u64,
+        forbid_em_dash: true,
+        check_blacklist: true,
+    }
+    let blacklist: Vec<str> = ["scam_acct"]
+
+    let clean: sieve.model.LintReport = lint_text(
+        "Shipping v2 with @builder_a today.\nMetrics look solid.",
+        rules,
+        blacklist.view_of(),
+    )?
+    assert clean.ok
+    assert clean.errors == 0u64
+    assert clean.warnings == 0u64
+
+    let bad_text: str = "Big news — guaranteed 100x!\nGoing to the moon with @spam @spam @spam\nMentioning @scam_acct TBD"
+    let dirty: sieve.model.LintReport = lint_text(
+        bad_text,
+        rules,
+        blacklist.view_of(),
+    )?
+    assert !dirty.ok
+    assert dirty.errors == 5u64
+    assert dirty.warnings == 1u64
+}
+
+test "lint_text fails closed on invalid regex pattern" {
+    let rules: sieve.config.LintRulesConfig = sieve.config.LintRulesConfig {
+        banned_substrings: [],
+        banned_regexes: [
+            sieve.config.LintRuleEntry {
+                name: "broken",
+                pattern: "[unclosed",
+                severity: "error",
+                message: "bad",
+            },
+        ],
+        max_handle_repeats: 0u64,
+        forbid_em_dash: false,
+        check_blacklist: false,
+    }
+    let res: Result<sieve.model.LintReport, RulesError> = try lint_text("hello", rules, [])
+    assert res.is_err()
+}
+
+test "diff_texts and diff_tierlist compute added removed and unified diff" {
+    let old_tier: str = "S: @alpha @beta\nA: @gamma\n"
+    let new_tier: str = "S: @alpha @delta\nA: @gamma @epsilon\n"
+
+    let same: str = diff_texts(old_tier, old_tier, "a", "b")
+    assert same.is_empty()
+
+    let report: TierDiffReport = diff_tierlist(old_tier, new_tier)
+    assert report.old_count == 3u64
+    assert report.new_count == 4u64
+    assert report.added.len() == 2u64
+    assert report.added[0u64] == "delta"
+    assert report.added[1u64] == "epsilon"
+    assert report.removed.len() == 1u64
+    assert report.removed[0u64] == "beta"
+    assert !report.unified_diff.is_empty()
+}
+
+test "run_ingest_hook runs sandboxed Lua 5.1 script and enforces step limits" {
+    let items: Vec<sieve.model.Item> = [
+        mk_test_item("i1", "alice", "quiet post", 5u64),
+        mk_test_item("i2", "bob", "viral post", 5000u64),
+    ]
+    let script: str = """
+local alerts = {}
+for i = 1, #items do
+    local it = items[i]
+    if it.likes >= 1000 then
+        alerts[#alerts + 1] = {
+            topic = source_name .. ":viral",
+            message = "High likes from " .. it.author_handle,
+            item_ids = { it.id }
+        }
+    end
+end
+return alerts
+"""
+    let alerts: Vec<HookAlert> = run_ingest_hook(script, "feed_1", items.view_of())?
+    assert alerts.len() == 1u64
+    assert alerts[0u64].topic == "feed_1:viral"
+    assert alerts[0u64].message == "High likes from bob"
+    assert alerts[0u64].item_ids.len() == 1u64
+    assert alerts[0u64].item_ids[0u64] == "i2"
+
+    let inf_res: Result<Vec<HookAlert>, RulesError> = try run_ingest_hook(
+        "while true do end",
+        "feed_1",
+        items.view_of(),
+    )
+    assert inf_res.is_err()
+}
+
+test "is_source_due and due_sources evaluate cron schedules" {
+    let base_ns: i64 = 1_700_000_000_000_000_000i64
+    // Never run -> due immediately
+    assert is_source_due("0 * * * *", 0i64, base_ns)?
+    // 10 minutes after last run on an hourly schedule -> not due
+    assert !is_source_due("0 * * * *", base_ns, base_ns + 600_000_000_000i64)?
+    // 2 hours after last run on an hourly schedule -> due
+    assert is_source_due("0 * * * *", base_ns, base_ns + 7_200_000_000_000i64)?
+
+    let bad_cron: Result<bool, RulesError> = try is_source_due("not a cron", base_ns, base_ns)
+    assert bad_cron.is_err()
+
+    let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+    cfg.sources.push(sieve.config.SourceConfig {
+        name: "due_src",
+        kind: "rss",
+        target: "https://example.org/rss",
+        cron: "*/15 * * * *",
+        tags: ["eco"],
+        weight: 1u32,
+        limit: 20u64,
+        headers: [],
+        on_ingest: .None,
+        enabled: true,
+    })
+    cfg.sources.push(sieve.config.SourceConfig {
+        name: "recent_src",
+        kind: "rss",
+        target: "https://example.org/rss2",
+        cron: "0 * * * *",
+        tags: ["eco"],
+        weight: 1u32,
+        limit: 20u64,
+        headers: [],
+        on_ingest: .None,
+        enabled: true,
+    })
+    cfg.sources.push(sieve.config.SourceConfig {
+        name: "disabled_src",
+        kind: "rss",
+        target: "https://example.org/rss3",
+        cron: "* * * * *",
+        tags: ["eco"],
+        weight: 1u32,
+        limit: 20u64,
+        headers: [],
+        on_ingest: .None,
+        enabled: false,
+    })
+
+    let runs: Vec<sieve.model.SourceRun> = [
+        sieve.model.SourceRun {
+            source_name: "due_src",
+            started_at_ns: base_ns - 3_600_000_000_000i64,
+            finished_at_ns: base_ns - 3_600_000_000_000i64,
+            ok: true,
+            items_added: 5u64,
+            error_message: "",
+        },
+        sieve.model.SourceRun {
+            source_name: "recent_src",
+            started_at_ns: base_ns - 60_000_000_000i64,
+            finished_at_ns: base_ns - 60_000_000_000i64,
+            ok: true,
+            items_added: 1u64,
+            error_message: "",
+        },
+    ]
+
+    let due: Vec<sieve.config.SourceConfig> = due_sources(cfg, runs.view_of(), base_ns)
+    assert due.len() == 1u64
+    assert due[0u64].name == "due_src"
+}

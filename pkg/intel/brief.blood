@@ -1,0 +1,328 @@
+namespace sieve.intel
+
+priv fn normalize_url(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let end: u64 = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    ascii_lower(trimmed[0u64..end].clone())
+}
+
+priv fn link_story_key(
+    mut ug: graph.UnGraph<u64, ()>,
+    mut key_to_first: Map<str, u64>,
+    key: str,
+    node_idx: u64,
+) {
+    if key.is_empty() {
+        return
+    }
+    if key_to_first.lookup(key) is .Some(first_idx) {
+        if first_idx != node_idx {
+            let a: graph.NodeId = graph.NodeId.from_u32(first_idx.to_u32())
+            let b: graph.NodeId = graph.NodeId.from_u32(node_idx.to_u32())
+            let _ = try ug.add_edge(a, b, ())
+        }
+    } else {
+        key_to_first.insert(key.clone(), node_idx)
+    }
+}
+
+priv fn cluster_rank_score(c: sieve.model.StoryCluster) -> u64 {
+    c.total_engagement + c.vip_mentions * 500u64
+}
+
+priv fn cmp_story_cluster(a: sieve.model.StoryCluster, b: sieve.model.StoryCluster) -> Ordering {
+    let c1: Ordering = cmp_u64_desc(cluster_rank_score(a), cluster_rank_score(b))
+    if c1 != .Equal {
+        return c1
+    }
+    cmp_str_asc(a.lead_item_id, b.lead_item_id)
+}
+
+pub fn cluster_stories(
+    items: [sieve.model.Item],
+    entities: [sieve.model.Entity],
+) -> Vec<sieve.model.StoryCluster> {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return []
+    }
+
+    let entity_map: Map<str, sieve.model.Entity> = Map.new<str, sieve.model.Entity>()
+    for i in 0u64..entities.len() {
+        let h: str = normalize_handle(entities[i].handle)
+        if !h.is_empty() {
+            entity_map.insert(move h, entities[i].clone())
+        }
+    }
+
+    let ug: graph.UnGraph<u64, ()> = graph.UnGraph.with_capacity<u64, ()>(n, n)
+    for i in 0u64..n {
+        let _ = try ug.add_node(i)
+    }
+
+    let key_to_first: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..n {
+        let item: sieve.model.Item = items[i].clone()
+        if !item.id.is_empty() {
+            link_story_key(mut ug, mut key_to_first, "id:${item.id}", i)
+        }
+        if item.quoted_id is .Some(qid) {
+            if !qid.is_empty() {
+                link_story_key(mut ug, mut key_to_first, "id:$qid", i)
+            }
+        }
+        if item.retweeted_id is .Some(rid) {
+            if !rid.is_empty() {
+                link_story_key(mut ug, mut key_to_first, "id:$rid", i)
+            }
+        }
+        if item.in_reply_to_id is .Some(pid) {
+            if !pid.is_empty() {
+                link_story_key(mut ug, mut key_to_first, "id:$pid", i)
+            }
+        }
+        let ukey: str = normalize_url(item.url)
+        if !ukey.is_empty() {
+            link_story_key(mut ug, mut key_to_first, "url:$ukey", i)
+        }
+    }
+
+    let comps: graph.Components = ug.connected_components()
+    let clusters: Vec<sieve.model.StoryCluster> = Vec.with_capacity<sieve.model.StoryCluster>(comps.len())
+    for ci in 0u64..comps.len() {
+        let comp: [graph.NodeId] = comps.component(ci)
+        if comp.is_empty() {
+            continue
+        }
+        let lead_idx: u64 = comp[0u64].index()
+        let lead_eng: u64 = item_engagement(items[lead_idx])
+        let total_engagement: u64 = 0u64
+        let author_set: Set<str> = Set.new<str>()
+        let vip_set: Set<str> = Set.new<str>()
+        let has_active_partner: bool = false
+        let item_ids: Vec<str> = Vec.with_capacity<str>(comp.len())
+
+        for k in 0u64..comp.len() {
+            let idx: u64 = comp[k].index()
+            let it: sieve.model.Item = items[idx].clone()
+            let eng: u64 = item_engagement(it)
+            total_engagement += eng
+            if eng > lead_eng || (eng == lead_eng && cmp_str_asc(it.id, items[lead_idx].id) == .Less) {
+                lead_idx = idx
+                lead_eng = eng
+            }
+            item_ids.push(it.id.clone())
+            let ah: str = normalize_handle(it.author_handle)
+            if !ah.is_empty() {
+                let _ = author_set.insert(ah.clone())
+                if entity_map.get_view(ah) is .Some(ent) {
+                    if ent.is_vip || ent.is_official {
+                        let _ = vip_set.insert(ah.clone())
+                    }
+                    let st: str = ascii_lower(ent.partner_status)
+                    if st == "active" || st == "partner" {
+                        has_active_partner = true
+                    }
+                }
+            }
+        }
+
+        item_ids.sort_by { a, b => cmp_str_asc(a, b) }
+        let authors: Vec<str> = []
+        let a_view: [str] = author_set.items_view()
+        for k in 0u64..a_view.len() {
+            authors.push(a_view[k].clone())
+        }
+        authors.sort_by { a, b => cmp_str_asc(a, b) }
+
+        let lead: sieve.model.Item = items[lead_idx].clone()
+        clusters.push(sieve.model.StoryCluster {
+            cluster_id: 0u64,
+            lead_item_id: lead.id,
+            lead_author: normalize_handle(lead.author_handle),
+            lead_text: if lead.text.is_empty() { lead.title } else { lead.text },
+            lead_url: lead.url,
+            item_ids,
+            authors,
+            total_engagement,
+            vip_mentions: vip_set.len(),
+            has_active_partner,
+        })
+    }
+
+    clusters.sort_by { a, b => cmp_story_cluster(a, b) }
+    let ranked: Vec<sieve.model.StoryCluster> = Vec.with_capacity<sieve.model.StoryCluster>(clusters.len())
+    for i in 0u64..clusters.len() {
+        let c: sieve.model.StoryCluster = clusters[i].clone()
+        ranked.push(sieve.model.StoryCluster {
+            cluster_id: i + 1u64,
+            lead_item_id: c.lead_item_id,
+            lead_author: c.lead_author,
+            lead_text: c.lead_text,
+            lead_url: c.lead_url,
+            item_ids: c.item_ids,
+            authors: c.authors,
+            total_engagement: c.total_engagement,
+            vip_mentions: c.vip_mentions,
+            has_active_partner: c.has_active_partner,
+        })
+    }
+    ranked
+}
+
+priv fn filter_brief_candidates(
+    ranked: [sieve.model.GraphRank],
+    entities: [sieve.model.Entity],
+    page: sieve.config.PageConfig,
+    cooldown_handles: [str],
+) -> Vec<sieve.model.GraphRank> {
+    let entity_map: Map<str, sieve.model.Entity> = Map.new<str, sieve.model.Entity>()
+    for i in 0u64..entities.len() {
+        let h: str = normalize_handle(entities[i].handle)
+        if !h.is_empty() {
+            entity_map.insert(move h, entities[i].clone())
+        }
+    }
+
+    let cooldown_set: Set<str> = Set.new<str>()
+    for i in 0u64..cooldown_handles.len() {
+        let h: str = normalize_handle(cooldown_handles[i])
+        if !h.is_empty() {
+            let _ = cooldown_set.insert(move h)
+        }
+    }
+
+    let self_handle: str = normalize_handle(page.handle)
+    let out: Vec<sieve.model.GraphRank> = []
+    for i in 0u64..ranked.len() {
+        let r: sieve.model.GraphRank = ranked[i].clone()
+        let h: str = normalize_handle(r.handle)
+        if h.is_empty() || h == self_handle || cooldown_set.contains(h) {
+            continue
+        }
+        let .Some(ent) = entity_map.get_view(h) else {
+            continue
+        }
+        if !ent.is_native {
+            continue
+        }
+        let pstatus: str = ascii_lower(ent.partner_status)
+        if pstatus == "blacklisted" || pstatus == "blacklist" {
+            continue
+        }
+        if ent.followers < page.min_followers {
+            continue
+        }
+        out.push(move r)
+    }
+    out
+}
+
+priv fn filter_uncovered_items(
+    items: [sieve.model.Item],
+    covered_ids: [str],
+) -> (Vec<sieve.model.Item>, u64) {
+    let covered_id_set: Set<str> = Set.new<str>()
+    for i in 0u64..covered_ids.len() {
+        let _ = covered_id_set.insert(covered_ids[i].clone())
+    }
+
+    let fresh_items: Vec<sieve.model.Item> = []
+    let excluded_already_covered: u64 = 0u64
+    for i in 0u64..items.len() {
+        if covered_id_set.contains(items[i].id) {
+            excluded_already_covered += 1u64
+        } else {
+            fresh_items.push(items[i].clone())
+        }
+    }
+    (fresh_items, excluded_already_covered)
+}
+
+pub fn generate_brief(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    page_name: str,
+    series: str,
+    window_hours_override: Option<u64>,
+    now_ns: i64,
+) -> sieve.model.BriefReport needs { std.sys.Fs } fails { IntelError } {
+    let .Some(page) = sieve.config.find_page(cfg, page_name) else {
+        fail IntelError.UnknownPage { name: page_name.clone() }
+    }
+    let raw_window: u64 = window_hours_override ?? page.recap_window_hours
+    let window_hours: u64 = if raw_window == 0u64 { 24u64 } else { raw_window }
+
+    let now_epoch: i64 = now_ns / 1_000_000_000i64
+    let since_epoch: i64 = now_epoch - (window_hours.to_i64() * 3600i64)
+    let cooldown_ns: i64 = page.spotlight_cooldown_days.to_i64() * 86_400_000_000_000i64
+    let handle_since_ns: i64 = if cooldown_ns > 0i64 { now_ns - cooldown_ns } else { now_ns }
+
+    let items: Vec<sieve.model.Item> = match try sieve.store.list_items_window(mut store, page.tag, since_epoch, 2000u64) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    let edges: Vec<sieve.model.Edge> = match try sieve.store.list_edges_window(mut store, page.tag, since_epoch) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    let entities: Vec<sieve.model.Entity> = match try sieve.store.list_entities(mut store, page.tag) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    let covered_ids_vec: Vec<str> = match try sieve.store.covered_item_ids(mut store, page.name, 0i64) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+    let covered_handles_vec: Vec<str> = match try sieve.store.covered_handles(mut store, page.name, handle_since_ns) {
+        .Ok(v) => v,
+        .Err(err) => fail IntelError.Store { message: std.text.show<sieve.store.StoreError>(err) },
+    }
+
+    let (fresh_items, excluded_already_covered): (Vec<sieve.model.Item>, u64) =
+        filter_uncovered_items(items.view_of(), covered_ids_vec.view_of())
+
+    let clusters: Vec<sieve.model.StoryCluster> = cluster_stories(fresh_items.view_of(), entities.view_of())
+    let graph_report: sieve.model.GraphReport = compute_graph_report(
+        page.tag,
+        window_hours,
+        edges.view_of(),
+        entities.view_of(),
+    )?
+    let trend_report: sieve.model.TrendReport = compute_trend_report(
+        page.tag,
+        window_hours,
+        fresh_items.view_of(),
+    )
+    let candidates: Vec<sieve.model.GraphRank> = filter_brief_candidates(
+        graph_report.top_ranked.view_of(),
+        entities.view_of(),
+        page,
+        covered_handles_vec.view_of(),
+    )
+
+    let warning: Option<str> = if fresh_items.is_empty() {
+        .Some("No uncovered items found in window")
+    } else {
+        .None
+    }
+
+    sieve.model.BriefReport {
+        page: page.name.clone(),
+        series: series.clone(),
+        tag: page.tag.clone(),
+        window_hours,
+        clusters,
+        candidates,
+        debates: graph_report.debates,
+        trends: trend_report.terms,
+        excluded_already_covered,
+        warning,
+    }
+}

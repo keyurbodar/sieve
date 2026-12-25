@@ -1,0 +1,314 @@
+/// Unit tests for `sieve.store` on in-memory databases and file-backed `MemFs` reopen.
+namespace sieve.store
+
+priv fn t_item(id: str, handle: str, title: str, text: str, tags: Vec<str>, epoch: i64) -> sieve.model.Item {
+    sieve.model.Item {
+        id: id.clone(),
+        source_name: "src1",
+        kind: "post",
+        tags: tags.clone(),
+        author_handle: handle.clone(),
+        author_name: "Author",
+        title: title.clone(),
+        text: text.clone(),
+        url: "https://example.invalid/$id",
+        quoted_id: .None,
+        retweeted_id: .None,
+        in_reply_to_id: .None,
+        likes: 10,
+        retweets: 2,
+        quotes: 1,
+        replies: 3,
+        views: 500,
+        created_at_epoch: epoch,
+        ingested_at_ns: 1000,
+        raw_json: "{}",
+    }
+}
+
+priv fn t_entity(handle: str, tags: Vec<str>, status: str) -> sieve.model.Entity {
+    sieve.model.Entity {
+        handle: handle.clone(),
+        name: "Entity $handle",
+        tags: tags.clone(),
+        entity_type: "builder",
+        is_native: true,
+        is_vip: false,
+        is_official: false,
+        partner_status: status.clone(),
+        followers: 1200,
+        median_views: 400,
+        median_likes: 25,
+        notes: "",
+        updated_at_ns: 100,
+    }
+}
+
+priv fn t_edge(src: str, dst: str, item_id: str, tags: Vec<str>, epoch: i64) -> sieve.model.Edge {
+    sieve.model.Edge {
+        src_handle: src.clone(),
+        dst_handle: dst.clone(),
+        kind: "mention",
+        weight: 2,
+        item_id: item_id.clone(),
+        tags: tags.clone(),
+        created_at_epoch: epoch,
+    }
+}
+
+test "upsert_items_batch counts new rows, updates FTS, and filters by tag window" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+
+        let a = t_item("1", "alice", "Release", "shipping fast compilers", ["alpha", "dev"], 100)
+        let b = t_item("2", "bob", "Update", "distributed consensus notes", ["beta"], 200)
+        assert upsert_items_batch(mut s, [a.clone(), b.clone()])? == 2
+        assert fts_count(mut s)? == 2
+
+        // Re-upserting an existing item returns 0 newly inserted and updates FTS text.
+        let a2 = t_item("1", "alice", "Release v2", "new memory model", ["alpha"], 100)
+        assert upsert_items_batch(mut s, [a2.clone()])? == 0
+        assert fts_count(mut s)? == 2
+        assert search_fts(mut s, "compilers", 10)?.len() == 0
+        let hits = search_fts(mut s, "memory", 10)?
+        assert hits.len() == 1
+        assert hits[0].id == "1"
+
+        // Tag filtering is exact (no substring false positives) and empty tag matches all.
+        assert list_items_window(mut s, "", 0, 10)?.len() == 2
+        assert list_items_window(mut s, "alpha", 0, 10)?.len() == 1
+        assert list_items_window(mut s, "alp", 0, 10)?.len() == 0
+        assert list_items_window(mut s, "", 150, 10)?.len() == 1
+    }
+}
+
+test "entities, blacklist, edges, and snapshots persist cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+
+        upsert_entities_batch(mut s, [
+            t_entity("alice", ["alpha"], "active"),
+            t_entity("mallory", ["alpha", "beta"], "blacklisted"),
+            t_entity("bob", ["beta"], "none"),
+        ])?
+        assert list_entities(mut s, "")?.len() == 3
+        assert list_entities(mut s, "alpha")?.len() == 2
+        assert blacklisted_handles(mut s)? == ["mallory"]
+
+        upsert_edges_batch(mut s, [
+            t_edge("alice", "bob", "10", ["alpha"], 500),
+            t_edge("bob", "alice", "11", ["beta"], 600),
+        ])?
+        assert list_edges_window(mut s, "", 0)?.len() == 2
+        assert list_edges_window(mut s, "alpha", 400)?.len() == 1
+        assert list_edges_window(mut s, "", 550)?.len() == 1
+
+        insert_snapshots_batch(mut s, [
+            sieve.model.MetricSnapshot {
+                item_id: "10",
+                likes: 5,
+                retweets: 1,
+                quotes: 0,
+                replies: 1,
+                views: 90,
+                captured_at_ns: 5000,
+            },
+        ])?
+        let (items, ents, edges, content) = counts(mut s)?
+        assert items == 0
+        assert ents == 3
+        assert edges == 2
+        assert content == 0
+    }
+}
+
+test "content lifecycle and coverage memory filter by approved/published status" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+
+        let draft = sieve.model.ContentItem {
+            id: "c1",
+            page: "p1",
+            series: "recap",
+            status: "draft",
+            title: "Daily",
+            body: "body",
+            published_url: .None,
+            covered_item_ids: ["i1", "i2"],
+            covered_handles: ["alice"],
+            created_at_ns: 100,
+            updated_at_ns: 100,
+        }
+        save_content(mut s, draft)?
+        // Drafts are not yet counted as covered.
+        assert covered_item_ids(mut s, "p1", 0)?.len() == 0
+        assert covered_handles(mut s, "p1", 0)?.len() == 0
+
+        assert update_content_status(mut s, "c1", "published", Option.Some("https://example.invalid/p/1"), 200)?
+        assert !update_content_status(mut s, "missing", "approved", .None, 200)?
+        assert covered_item_ids(mut s, "p1", 150)? == ["i1", "i2"]
+        assert covered_handles(mut s, "p1", 150)? == ["alice"]
+        assert covered_item_ids(mut s, "p1", 250)?.len() == 0
+
+        let listed = list_content(mut s, Option.Some("p1"), Option.Some("published"), 10)?
+        assert listed.len() == 1
+        assert listed[0].published_url == Option.Some("https://example.invalid/p/1")
+        assert listed[0].covered_item_ids == ["i1", "i2"]
+        assert listed[0].covered_handles == ["alice"]
+    }
+}
+
+test "source runs keep only latest per source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+
+        record_source_run(mut s, sieve.model.SourceRun {
+            source_name: "s1",
+            started_at_ns: 10,
+            finished_at_ns: 20,
+            ok: false,
+            items_added: 0,
+            error_message: "timeout",
+        })?
+        record_source_run(mut s, sieve.model.SourceRun {
+            source_name: "s1",
+            started_at_ns: 30,
+            finished_at_ns: 40,
+            ok: true,
+            items_added: 7,
+            error_message: "",
+        })?
+        record_source_run(mut s, sieve.model.SourceRun {
+            source_name: "s2",
+            started_at_ns: 25,
+            finished_at_ns: 35,
+            ok: true,
+            items_added: 2,
+            error_message: "",
+        })?
+        let runs = latest_source_runs(mut s)?
+        assert runs.len() == 2
+        assert runs[0].source_name == "s1"
+        assert runs[0].ok
+        assert runs[0].items_added == 7
+        assert runs[1].source_name == "s2"
+    }
+}
+
+test "query_readonly_json serializes SELECT results and rejects writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = open_memory()?
+        defer close(move s)
+
+        upsert_items_batch(mut s, [t_item("1", "alice", "Hello", "world", ["t"], 10)])?
+        let json = query_readonly_json(mut s, "SELECT id, author_handle, likes FROM items;", 10)?
+        assert json == "[{\"id\":\"1\",\"author_handle\":\"alice\",\"likes\":10}]"
+
+        let pragma_json = query_readonly_json(mut s, "PRAGMA user_version", 10)?
+        assert pragma_json.contains("1")
+
+        assert (try query_readonly_json(mut s, "DELETE FROM items", 10)) is .Err(.Query { .. })
+        assert (try query_readonly_json(mut s, "INSERT INTO kv_meta VALUES('a','b')", 10)) is .Err(.Query { .. })
+        assert (try query_readonly_json(mut s, "SELECT 1; DROP TABLE items", 10)) is .Err(.Query { .. })
+        assert (try query_readonly_json(mut s, "PRAGMA user_version = 99", 10)) is .Err(.Query { .. })
+    }
+}
+
+test "file database persists across reopen and kv_meta works" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let s = open("/data/sieve/sieve.db")?
+            defer close(move s)
+            upsert_items_batch(mut s, [t_item("1", "alice", "Persist", "searchable words", ["t"], 50)])?
+            set_kv(mut s, "cursor", "v1")?
+        }
+        let again = open("/data/sieve/sieve.db")?
+        defer close(move again)
+        assert search_fts(mut again, "searchable", 10)?.len() == 1
+        assert get_kv(mut again, "cursor")? == Option.Some("v1")
+    }
+}
+
+test "passive entity upsert preserves curated blacklist and vip flags and csv preserves followers" {
+    provide { std.sys.Host } {
+        let s = open_memory()?
+        defer close(move s)
+
+        let curated = sieve.model.Entity {
+            handle: "curated_a",
+            name: "Curated A",
+            tags: ["eco"],
+            entity_type: "project",
+            is_native: true,
+            is_vip: true,
+            is_official: false,
+            partner_status: "blacklisted",
+            followers: 50_000u64,
+            median_views: 1000u64,
+            median_likes: 50u64,
+            notes: "do not cover",
+            updated_at_ns: 100i64,
+        }
+        upsert_entities_batch(mut s, [curated])?
+
+        let x_discovered = sieve.model.Entity {
+            handle: "curated_a",
+            name: "Curated A Renamed",
+            tags: ["other"],
+            entity_type: "account",
+            is_native: false,
+            is_vip: false,
+            is_official: false,
+            partner_status: "none",
+            followers: 55_000u64,
+            median_views: 0u64,
+            median_likes: 0u64,
+            notes: "x bio",
+            updated_at_ns: 200i64,
+        }
+        upsert_passive_entities_batch(mut s, [x_discovered])?
+
+        let csv_without_followers = sieve.model.Entity {
+            handle: "curated_a",
+            name: "",
+            tags: ["eco"],
+            entity_type: "project",
+            is_native: true,
+            is_vip: true,
+            is_official: false,
+            partner_status: "blacklisted",
+            followers: 0u64,
+            median_views: 0u64,
+            median_likes: 0u64,
+            notes: "",
+            updated_at_ns: 300i64,
+        }
+        upsert_entities_batch(mut s, [csv_without_followers])?
+
+        let ents = list_entities(mut s, "")?
+        assert ents.len() == 1u64
+        let got = ents.get_cloned(0u64) ?? fail StoreError.Query { op: "test", message: "missing" }
+        assert got.partner_status == "blacklisted"
+        assert got.is_vip == true
+        assert got.is_native == true
+        assert got.followers == 55_000u64
+        assert got.notes == "do not cover"
+        assert blacklisted_handles(mut s)?.len() == 1u64
+    }
+}
+
+test "query_readonly_json rejects parenthesized mutating PRAGMA and comment-hidden semicolons" {
+    provide { std.sys.Host } {
+        let s = open_memory()?
+        defer close(move s)
+
+        assert (try query_readonly_json(mut s, "PRAGMA user_version(99)", 10)) is .Err(_)
+        assert (try query_readonly_json(mut s, "PRAGMA journal_mode(DELETE)", 10)) is .Err(_)
+        assert (try query_readonly_json(mut s, "SELECT 1 -- '\n; DROP TABLE items", 10)) is .Err(_)
+        assert (try query_readonly_json(mut s, "PRAGMA table_info(items)", 50)) is .Ok(_)
+    }
+}

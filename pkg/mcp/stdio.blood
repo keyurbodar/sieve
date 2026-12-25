@@ -1,0 +1,119 @@
+// Line-delimited JSON-RPC stdio transport for MCP.
+namespace sieve.mcp
+
+/// Maximum accepted line length (16 MiB).
+pub const MAX_LINE_BYTES: u64 = 16_777_216
+
+/// Splits a byte stream into newline-delimited frames.
+pub struct LineScanner {
+    priv partial: Vec<u8>
+    priv discarding: bool
+    priv max_line: u64
+}
+
+pub fn LineScanner.new(max_line: u64 = MAX_LINE_BYTES) -> LineScanner {
+    LineScanner { partial: [], discarding: false, max_line }
+}
+
+priv fn take_line(mut s: LineScanner) -> Vec<u8> {
+    let line: Vec<u8> = std.mem.replace<Vec<u8>>(mut s.partial, [])
+    if s.discarding {
+        s.discarding = false
+        return ['!']
+    }
+    if line.len() > 0 && line[line.len() - 1] == '\r' {
+        line.truncate(line.len() - 1)
+    }
+    line
+}
+
+priv fn push_partial(mut s: LineScanner, bytes: [u8]) {
+    if s.discarding { return }
+    if s.partial.len() + bytes.len() > s.max_line {
+        s.partial.clear()
+        s.discarding = true
+        return
+    }
+    s.partial.push_bytes(bytes)
+}
+
+/// Consumes `bytes` and returns every completed non-empty line.
+pub fn LineScanner.feed(mut s: LineScanner, bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        push_partial(mut s, bytes[start..i])
+        let line: Vec<u8> = take_line(mut s)
+        if !line.is_empty() { out.push(line) }
+        start = i + 1
+    }
+    push_partial(mut s, bytes[start..bytes.len()])
+    out
+}
+
+/// Returns any trailing partial line at EOF.
+pub fn LineScanner.finish(mut s: LineScanner) -> Option<Vec<u8>> {
+    let line: Vec<u8> = take_line(mut s)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+priv fn write_line(mut message: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    message.push_byte('\n')
+    std.sys.Stdio.write_out(message.view_of())?
+}
+
+priv fn process_stdio_line(
+    mut session: Session,
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    line: Vec<u8>,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    if is_notification(line) {
+        let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = session.respond(line, mut unused)
+        return
+    }
+    if request_id(line) is .Some(id) {
+        if session.take_cancelled(id) { return }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if handle_message(mut session, mut store, cfg, line, mut out) {
+        write_line(mut out)?
+    }
+}
+
+/// Serves MCP over stdin and stdout until EOF.
+pub fn run_stdio(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let session: Session = Session.new()
+    let scanner: LineScanner = LineScanner.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { break }
+        for line in move scanner.feed(buf.view_of()) {
+            process_stdio_line(mut session, mut store, cfg, line)?
+        }
+    }
+    if scanner.finish() is .Some(tail) {
+        process_stdio_line(mut session, mut store, cfg, tail)?
+    }
+}

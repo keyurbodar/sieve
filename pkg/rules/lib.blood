@@ -1,0 +1,87 @@
+namespace sieve.rules
+
+@derive(Eq, Show)
+pub enum RulesError {
+    Regex { pattern: str, message: str }
+    Lua { message: str }
+    Cron { expr: str, message: str }
+    Store { message: str }
+}
+
+priv fn ascii_lower_rules(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn normalize_handle_rules(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let start: u64 = 0u64
+    while start < trimmed.len() && trimmed.byte(start) == 64u8 {
+        start += 1u64
+    }
+    if start >= trimmed.len() {
+        return ""
+    }
+    ascii_lower_rules(trimmed[start..trimmed.len()].clone())
+}
+
+priv fn is_handle_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn extract_handles_from_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 64u8 {
+            let prev_ok: bool = if i == 0u64 { true } else { !is_handle_byte(text.byte(i - 1u64)) }
+            if prev_ok {
+                let start: u64 = i + 1u64
+                let end: u64 = start
+                while end < n && is_handle_byte(text.byte(end)) {
+                    end += 1u64
+                }
+                if end > start {
+                    out.push(ascii_lower_rules(text[start..end].clone()))
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cmp_str_asc_rules(a: str, b: str) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}

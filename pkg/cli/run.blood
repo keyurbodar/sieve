@@ -1,0 +1,538 @@
+// Command dispatch, daemon scheduler with config hot-reload, and MCP launch.
+namespace sieve.cli
+
+/// Parses CLI arguments, executes the requested command, and returns exit code (0, 1, or 2).
+pub fn run_cli() -> u8 needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let args: SieveArgs = try {
+        cli.try_parse_env_as<SieveArgs>("sieve", sieve.mcp.SERVER_VERSION)?
+    } catch {
+        u => return cli.report(u),
+    }
+    try {
+        run_command(args)?
+    } catch {
+        CliError.BadUsage { message } => {
+            std.sys.Stdio.eprintln("sieve: $message")
+            2
+        },
+        CliError.Failed { message } => {
+            std.sys.Stdio.eprintln("sieve: $message")
+            1
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Printer {
+    format: OutputFormat
+    tty: bool
+}
+
+priv fn make_printer(global: GlobalArgs) -> Printer needs { std.sys.Stdio } {
+    Printer {
+        format: global.format ?? OutputFormat.Markdown,
+        tty: std.sys.Stdio.is_tty(1),
+    }
+}
+
+priv fn print_text(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let line: str = if text.ends_with("\n") { text.clone() } else { "$text\n" }
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } catch {
+        e => fail CliError.Failed { message: "$e" },
+    }
+}
+
+priv fn print_result(p: Printer, text: str) needs { std.sys.Stdio } fails { CliError } {
+    print_text(if p.tty { strip_controls(text) } else { text.clone() })?
+}
+
+priv fn load_cfg(global: GlobalArgs) -> sieve.config.SieveConfig
+    needs { std.sys.Env, std.sys.Fs } fails { CliError }
+{
+    try {
+        sieve.config.load_config(global.config.clone())?
+    } catch {
+        e => fail CliError.Failed { message: "config: $e" },
+    }
+}
+
+priv fn open_store(cfg: sieve.config.SieveConfig) -> sieve.store.Store
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError }
+{
+    let db_path: str = sieve.config.expand_tilde(cfg.db.path)
+    try {
+        sieve.store.open(db_path)?
+    } catch {
+        e => fail CliError.Failed { message: "store: $e" },
+    }
+}
+
+priv fn split_csv_list(raw: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw is .Some(text) {
+        let parts: Vec<str> = text.split(",")
+        for p in parts {
+            let trimmed: str = p.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+        }
+    }
+    out
+}
+
+priv fn run_on_ingest_hook(
+    src: sieve.config.SourceConfig,
+    items: [sieve.model.Item],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(script_path) = src.on_ingest else { return }
+    if script_path.trim().is_empty() || items.is_empty() { return }
+    let resolved: str = sieve.config.expand_tilde(script_path)
+    let script_src: str = try {
+        std.sys.Fs.read_text(resolved)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sieve: hook ${src.name}: cannot read $resolved (I/O error)")
+            return
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sieve: hook ${src.name}: cannot read $resolved (invalid UTF-8)")
+            return
+        },
+    }
+    let alerts: Vec<sieve.rules.HookAlert> = try {
+        sieve.rules.run_ingest_hook(script_src, src.name, items)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("sieve: hook ${src.name} failed: $e")
+            return
+        },
+    }
+    for alert in alerts {
+        std.sys.Stdio.eprintln("sieve: alert [${alert.topic}] ${one_line(alert.message)}")
+    }
+}
+
+priv fn format_outcomes(outcomes: Vec<sieve.ingest.IngestOutcome>, p: Printer) -> str {
+    match p.format {
+        .Json => {
+            let out: str = "["
+            for i in 0..outcomes.len() {
+                if i > 0 { out.push(",") }
+                let o: view sieve.ingest.IngestOutcome = outcomes[i]
+                let src_json: str = std.json.encode<str>(o.source_name)
+                out.push("{\"source\":$src_json,\"fetched\":${o.items_fetched},\"added\":${o.items_added},\"edges\":${o.edges_added},\"entities\":${o.entities_updated}}")
+            }
+            out.push("]")
+            out
+        },
+        .Compact => {
+            if outcomes.is_empty() { return "No sources synced.\n" }
+            let out: str = ""
+            for o in outcomes {
+                out.push("${o.source_name}  fetched=${o.items_fetched}  added=${o.items_added}  edges=${o.edges_added}  entities=${o.entities_updated}\n")
+            }
+            out
+        },
+        .Markdown => {
+            if outcomes.is_empty() { return "No sources synced.\n" }
+            let out: str = "# Sync Results (${outcomes.len()})\n"
+            for o in outcomes {
+                out.push("- **${o.source_name}**: fetched ${o.items_fetched} · added ${o.items_added} · edges ${o.edges_added} · entities ${o.entities_updated}\n")
+            }
+            out
+        },
+    }
+}
+
+priv fn run_sync(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    source: Option<str>,
+    p: Printer,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { CliError } {
+    if source is .Some(name) {
+        let .Some(src) = sieve.config.find_source(cfg, name) else {
+            fail CliError.BadUsage { message: "unknown source \"$name\"" }
+        }
+        let outcome: sieve.ingest.IngestOutcome = try {
+            sieve.ingest.sync_source(mut store, cfg, src.clone())?
+        } catch {
+            e => fail CliError.Failed { message: "sync $name: $e" },
+        }
+        run_on_ingest_hook(src, outcome.fetched_items)
+        print_result(p, format_outcomes([outcome], p))?
+        return
+    }
+    let outcomes: Vec<sieve.ingest.IngestOutcome> = sieve.ingest.sync_all(mut store, cfg)
+    for o in outcomes {
+        if sieve.config.find_source(cfg, o.source_name) is .Some(src) {
+            run_on_ingest_hook(src, o.fetched_items)
+        }
+    }
+    print_result(p, format_outcomes(outcomes, p))?
+}
+
+priv fn run_daemon(
+    global: GlobalArgs,
+    initial_cfg: sieve.config.SieveConfig,
+    tick_sec: u64,
+) needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    let cfg: sieve.config.SieveConfig = initial_cfg.clone()
+    let cfg_path: str = sieve.config.resolve_config_path(global.config.clone())
+    let fingerprint: Option<str> = sieve.config.config_fingerprint(cfg_path)
+    let store: sieve.store.Store = open_store(cfg)?
+    defer sieve.store.close(move store)
+    let eff_tick_sec: u64 = if tick_sec == 0u64 { 30u64 } else { tick_sec }
+    let tick_ms: i64 = (eff_tick_sec * 1000u64).to_i64()
+    std.sys.Stdio.eprintln("sieve daemon: started (tick=${eff_tick_sec}s, sources=${cfg.sources.len()})")
+    while !std.tasks.scope_cancelled() {
+        let current_fp: Option<str> = sieve.config.config_fingerprint(cfg_path)
+        if current_fp != fingerprint {
+            let reloaded: Option<sieve.config.SieveConfig> = try {
+                .Some(sieve.config.load_config(global.config.clone())?)
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("sieve daemon: hot-reload failed: $e")
+                    .None
+                },
+            }
+            if reloaded is .Some(next_cfg) {
+                cfg = next_cfg
+                fingerprint = current_fp
+                std.sys.Stdio.eprintln("sieve daemon: reloaded config ($cfg_path, sources=${cfg.sources.len()})")
+            }
+        }
+        let now_ns: i64 = std.sys.Clock.wall().ns
+        let runs: Vec<sieve.model.SourceRun> = try {
+            sieve.store.latest_source_runs(mut store)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("sieve daemon: failed reading source runs: $e")
+                []
+            },
+        }
+        let due: Vec<sieve.config.SourceConfig> = sieve.rules.due_sources(cfg, runs, now_ns)
+        for src in due {
+            let outcome: Option<sieve.ingest.IngestOutcome> = try {
+                .Some(sieve.ingest.sync_source(mut store, cfg, src.clone())?)
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("sieve daemon: source ${src.name} failed: $e")
+                    .None
+                },
+            }
+            if outcome is .Some(o) {
+                std.sys.Stdio.eprintln("sieve daemon: synced ${o.source_name} (added=${o.items_added})")
+                run_on_ingest_hook(src, o.fetched_items)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(tick_ms))
+    }
+}
+
+priv fn run_content_verb(
+    mut store: sieve.store.Store,
+    verb: ContentVerb,
+    p: Printer,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    match verb {
+        .Add { page, series, title, body, id, item_ids, handles } => {
+            let cid: str = match id {
+                .Some(v) => v.clone(),
+                .None => "c_$now_ns",
+            }
+            let item = sieve.model.ContentItem {
+                id: cid.clone(),
+                page: page.clone(),
+                series: series.clone(),
+                status: "draft",
+                title: title.clone(),
+                body: body.clone() ?? "",
+                published_url: .None,
+                covered_item_ids: split_csv_list(item_ids),
+                covered_handles: split_csv_list(handles),
+                created_at_ns: now_ns,
+                updated_at_ns: now_ns,
+            }
+            try {
+                sieve.store.save_content(mut store, item)?
+            } catch {
+                e => fail CliError.Failed { message: "content add: $e" },
+            }
+            print_result(p, "Saved content item $cid (draft)\n")?
+        },
+        .Approve { id } => {
+            let ok: bool = try {
+                sieve.store.update_content_status(mut store, id, "approved", .None, now_ns)?
+            } catch {
+                e => fail CliError.Failed { message: "content approve: $e" },
+            }
+            if !ok { fail CliError.Failed { message: "content item $id not found" } }
+            print_result(p, "Approved content item $id\n")?
+        },
+        .Publish { id, url } => {
+            let ok: bool = try {
+                sieve.store.update_content_status(mut store, id, "published", url, now_ns)?
+            } catch {
+                e => fail CliError.Failed { message: "content publish: $e" },
+            }
+            if !ok { fail CliError.Failed { message: "content item $id not found" } }
+            print_result(p, "Published content item $id\n")?
+        },
+        .Reject { id } => {
+            let ok: bool = try {
+                sieve.store.update_content_status(mut store, id, "rejected", .None, now_ns)?
+            } catch {
+                e => fail CliError.Failed { message: "content reject: $e" },
+            }
+            if !ok { fail CliError.Failed { message: "content item $id not found" } }
+            print_result(p, "Rejected content item $id\n")?
+        },
+        .List { page, status } => {
+            let items: Vec<sieve.model.ContentItem> = try {
+                sieve.store.list_content(mut store, page, status, 200u64)?
+            } catch {
+                e => fail CliError.Failed { message: "content list: $e" },
+            }
+            print_result(p, format_content(items, p.format, p.tty))?
+        },
+    }
+}
+
+priv fn resolve_cli_lint_rules(
+    cfg: sieve.config.SieveConfig,
+    page: Option<str>,
+) -> sieve.config.LintRulesConfig needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let rules_path: Option<str> = if page is .Some(page_name) {
+        if sieve.config.find_page(cfg, page_name) is .Some(pg) {
+            if pg.rules_file is .Some(rf) && !rf.trim().is_empty() {
+                .Some(rf.clone())
+            } else {
+                cfg.lint_rules_file.clone()
+            }
+        } else {
+            cfg.lint_rules_file.clone()
+        }
+    } else {
+        cfg.lint_rules_file.clone()
+    }
+    try {
+        sieve.config.load_lint_rules(rules_path)?
+    } catch {
+        e => fail CliError.Failed { message: "lint rules: $e" },
+    }
+}
+
+priv fn format_tier_diff(r: sieve.rules.TierDiffReport, p: Printer) -> str {
+    match p.format {
+        .Json => if p.tty {
+            std.json.encode_pretty<sieve.rules.TierDiffReport>(r)
+        } else {
+            std.json.encode<sieve.rules.TierDiffReport>(r)
+        },
+        .Compact => {
+            let out: str = "tierlist old=${r.old_count} new=${r.new_count} added=${r.added.len()} removed=${r.removed.len()}\n"
+            if !r.added.is_empty() { out.push("+ ${std.text.join(r.added, ", ")}\n") }
+            if !r.removed.is_empty() { out.push("- ${std.text.join(r.removed, ", ")}\n") }
+            out
+        },
+        .Markdown => {
+            let out: str = "# Tierlist Diff\nold: ${r.old_count} · new: ${r.new_count} · added: ${r.added.len()} · removed: ${r.removed.len()}\n"
+            if !r.added.is_empty() {
+                out.push("\n## Added\n- ${std.text.join(r.added, "\n- ")}\n")
+            }
+            if !r.removed.is_empty() {
+                out.push("\n## Removed\n- ${std.text.join(r.removed, "\n- ")}\n")
+            }
+            if !r.unified_diff.is_empty() {
+                out.push("\n```diff\n${r.unified_diff}\n```\n")
+            }
+            out
+        },
+    }
+}
+
+priv fn run_command(args: SieveArgs) -> u8 needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { CliError } {
+    let p: Printer = make_printer(args.global)
+    if args.verb is .Diff { old_file, new_file, tierlist } {
+        let old_text: str = try {
+            std.sys.Fs.read_text(old_file)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Failed { message: "reading $old_file: I/O error" },
+            std.Malformed { .. } => fail CliError.Failed { message: "reading $old_file: invalid UTF-8" },
+        }
+        let new_text: str = try {
+            std.sys.Fs.read_text(new_file)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Failed { message: "reading $new_file: I/O error" },
+            std.Malformed { .. } => fail CliError.Failed { message: "reading $new_file: invalid UTF-8" },
+        }
+        if tierlist {
+            let report: sieve.rules.TierDiffReport = sieve.rules.diff_tierlist(old_text, new_text)
+            print_result(p, format_tier_diff(report, p))?
+        } else {
+            let unified: str = sieve.rules.diff_texts(old_text, new_text, old_file, new_file)
+            print_result(p, unified)?
+        }
+        return 0
+    }
+
+    let cfg: sieve.config.SieveConfig = load_cfg(args.global)?
+    if args.verb is .Daemon { tick_sec } {
+        run_daemon(args.global, cfg, tick_sec)?
+        return 0
+    }
+
+    let store: sieve.store.Store = open_store(cfg)?
+    defer sieve.store.close(move store)
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let now_epoch: i64 = now_ns / 1_000_000_000i64
+
+    match args.verb {
+        .Sync { source } => {
+            run_sync(mut store, cfg, source, p)?
+            0
+        },
+        .Query { fts, limit } => {
+            let items: Vec<sieve.model.Item> = try {
+                sieve.store.search_fts(mut store, fts, limit)?
+            } catch {
+                e => fail CliError.Failed { message: "query: $e" },
+            }
+            print_result(p, format_items(items, p.format, p.tty))?
+            0
+        },
+        .Sql { query, limit } => {
+            let json_out: str = try {
+                sieve.store.query_readonly_json(mut store, query, limit)?
+            } catch {
+                e => fail CliError.Failed { message: "sql: $e" },
+            }
+            print_result(p, json_out)?
+            0
+        },
+        .Graph { tag, window } => {
+            let report: sieve.model.GraphReport = try {
+                sieve.intel.analyze_graph(mut store, tag, window, now_epoch)?
+            } catch {
+                e => fail CliError.Failed { message: "graph: $e" },
+            }
+            print_result(p, format_graph(report, p.format, p.tty))?
+            0
+        },
+        .Trends { tag, window } => {
+            let report: sieve.model.TrendReport = try {
+                sieve.intel.analyze_trends(mut store, tag, window, now_epoch)?
+            } catch {
+                e => fail CliError.Failed { message: "trends: $e" },
+            }
+            print_result(p, format_trends(report, p.format, p.tty))?
+            0
+        },
+        .Brief { page, series, window } => {
+            let report: sieve.model.BriefReport = try {
+                sieve.intel.generate_brief(mut store, cfg, page, series, window, now_ns)?
+            } catch {
+                e => fail CliError.Failed { message: "brief: $e" },
+            }
+            print_result(p, format_brief(report, p.format, p.tty))?
+            0
+        },
+        .Content { verb } => {
+            run_content_verb(mut store, verb, p)?
+            0
+        },
+        .Lint { file, page } => {
+            let text: str = try {
+                std.sys.Fs.read_text(file)?
+            } catch {
+                std.sys.IoError { .. } => fail CliError.Failed { message: "reading $file: I/O error" },
+                std.Malformed { .. } => fail CliError.Failed { message: "reading $file: invalid UTF-8" },
+            }
+            let rules: sieve.config.LintRulesConfig = resolve_cli_lint_rules(cfg, page)?
+            let blacklist: Vec<str> = try {
+                sieve.store.blacklisted_handles(mut store)?
+            } catch {
+                e => fail CliError.Failed { message: "blacklist: $e" },
+            }
+            let report: sieve.model.LintReport = try {
+                sieve.rules.lint_text(text, rules, blacklist)?
+            } catch {
+                e => fail CliError.Failed { message: "lint: $e" },
+            }
+            print_result(p, format_lint(report, p.format, p.tty))?
+            if report.ok { 0 } else { 1 }
+        },
+        .Doctor => {
+            let report: sieve.model.DoctorReport = sieve.doctor.run_doctor(mut store, cfg, now_ns)
+            print_result(p, format_doctor(report, p.format, p.tty))?
+            if report.ok { 0 } else { 1 }
+        },
+        .Mcp { transport, listen } => {
+            let kind: TransportKind = transport ?? TransportKind.Stdio
+            match kind {
+                .Stdio => {
+                    try {
+                        sieve.mcp.run_stdio(mut store, cfg)?
+                    } catch {
+                        e => fail CliError.Failed { message: "mcp stdio: $e" },
+                    }
+                },
+                .Http => {
+                    let default_addr: str = if cfg.server.http_listen.trim().is_empty() {
+                        "127.0.0.1:8788"
+                    } else {
+                        cfg.server.http_listen.clone()
+                    }
+                    let addr: str = listen ?? default_addr
+                    try {
+                        sieve.mcp.run_http(mut store, addr, cfg)?
+                    } catch {
+                        e => fail CliError.Failed { message: "mcp http: $e" },
+                    }
+                },
+            }
+            0
+        },
+        .Daemon { .. } | .Diff { .. } => 0,
+    }
+}

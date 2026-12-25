@@ -1,0 +1,106 @@
+namespace sieve.rules
+
+@derive(Eq, Show, std.Json)
+pub struct HookAlert {
+    pub topic: str
+    pub message: str
+    pub item_ids: Vec<str>
+}
+
+priv fn item_to_lua_value(item: sieve.model.Item) -> lua.Value {
+    let tags_entries: Vec<lua.Entry> = []
+    for i in 0u64..item.tags.len() {
+        tags_entries.push(lua.Entry {
+            key: lua.Value.from_i64((i + 1u64).to_i64()),
+            value: lua.Value.from_str(item.tags[i]),
+        })
+    }
+    let entries: Vec<lua.Entry> = [
+        lua.Entry { key: lua.Value.from_str("id"), value: lua.Value.from_str(item.id) },
+        lua.Entry { key: lua.Value.from_str("source_name"), value: lua.Value.from_str(item.source_name) },
+        lua.Entry { key: lua.Value.from_str("kind"), value: lua.Value.from_str(item.kind) },
+        lua.Entry { key: lua.Value.from_str("tags"), value: .Table(tags_entries) },
+        lua.Entry { key: lua.Value.from_str("author_handle"), value: lua.Value.from_str(item.author_handle) },
+        lua.Entry { key: lua.Value.from_str("author_name"), value: lua.Value.from_str(item.author_name) },
+        lua.Entry { key: lua.Value.from_str("title"), value: lua.Value.from_str(item.title) },
+        lua.Entry { key: lua.Value.from_str("text"), value: lua.Value.from_str(item.text) },
+        lua.Entry { key: lua.Value.from_str("url"), value: lua.Value.from_str(item.url) },
+        lua.Entry { key: lua.Value.from_str("likes"), value: lua.Value.from_i64(item.likes.to_i64()) },
+        lua.Entry { key: lua.Value.from_str("retweets"), value: lua.Value.from_i64(item.retweets.to_i64()) },
+        lua.Entry { key: lua.Value.from_str("quotes"), value: lua.Value.from_i64(item.quotes.to_i64()) },
+        lua.Entry { key: lua.Value.from_str("replies"), value: lua.Value.from_i64(item.replies.to_i64()) },
+        lua.Entry { key: lua.Value.from_str("views"), value: lua.Value.from_i64(item.views.to_i64()) },
+        lua.Entry { key: lua.Value.from_str("created_at_epoch"), value: lua.Value.from_i64(item.created_at_epoch) },
+    ]
+    .Table(entries)
+}
+
+priv fn lua_value_to_alert(val: lua.Value) -> Option<HookAlert> {
+    let topic: str = ""
+    if val.get_view("topic") is .Some(v) {
+        if v.to_str() is .Some(s) {
+            topic = s
+        }
+    }
+    let message: str = ""
+    if val.get_view("message") is .Some(v) {
+        if v.to_str() is .Some(s) {
+            message = s
+        }
+    }
+    if topic.is_empty() && message.is_empty() {
+        return .None
+    }
+    let item_ids: Vec<str> = []
+    if val.get_view("item_ids") is .Some(ids_val) {
+        if ids_val is .Table(entries) {
+            for i in 0u64..entries.len() {
+                if entries[i].value.to_str() is .Some(id_s) {
+                    item_ids.push(move id_s)
+                }
+            }
+        }
+    }
+    .Some(HookAlert { topic, message, item_ids })
+}
+
+pub fn run_ingest_hook(
+    script_source: str,
+    source_name: str,
+    items: [sieve.model.Item],
+) -> Vec<HookAlert> fails { RulesError } {
+    let limits: lua.Limits = lua.Limits {
+        max_steps: 500_000u64,
+        max_depth: 64u64,
+        max_tables: 4_096u64,
+        max_mem_bytes: 8_388_608u64,
+    }
+    let vm: lua.Vm = lua.Vm.with_limits(limits) catch {
+        lua.Error { message, .. } => fail RulesError.Lua { message }
+    }
+    vm.set_global("source_name", lua.Value.from_str(source_name)) catch {
+        lua.Error { message, .. } => fail RulesError.Lua { message }
+    }
+    let item_entries: Vec<lua.Entry> = Vec.with_capacity<lua.Entry>(items.len())
+    for i in 0u64..items.len() {
+        item_entries.push(lua.Entry {
+            key: lua.Value.from_i64((i + 1u64).to_i64()),
+            value: item_to_lua_value(items[i]),
+        })
+    }
+    vm.set_global("items", .Table(item_entries)) catch {
+        lua.Error { message, .. } => fail RulesError.Lua { message }
+    }
+    let result: lua.Value = vm.eval(script_source) catch {
+        lua.Error { message, .. } => fail RulesError.Lua { message }
+    }
+    let alerts: Vec<HookAlert> = []
+    if result is .Table(entries) {
+        for i in 0u64..entries.len() {
+            if lua_value_to_alert(entries[i].value) is .Some(alert) {
+                alerts.push(move alert)
+            }
+        }
+    }
+    alerts
+}
