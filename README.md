@@ -14,20 +14,29 @@ All sources, schedules, editorial pages, lint rules, and Lua hooks live outside 
 - **CLI + 8-tool MCP server:** Both stdio and Streamable HTTP (`GET /health`, `POST /mcp`) with constant-time Bearer auth for remote hosting.
 - **Self-audit:** `sieve doctor` verifies DB counts, FTS5 parity, config uniqueness, external paths, source freshness, `leech` reachability, and cookies presence.
 
+## Install
+
+Prebuilt Linux x86_64 binary (no toolchain required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/keyurbodar/sieve/main/install.sh | sh
+```
+
+Or build from source:
+
+```bash
+blood build sieve.app.main -o ./sieve --release
+blood test --all-reaching
+```
+
 ## Quick Start
 
 ```bash
-# Build
-blood build sieve.app.main -o ./sieve --release
-
-# Run tests
-blood test --all-reaching
-
 # Sync all enabled sources from ~/.config/sieve/sieve.toml
-./sieve sync
+sieve sync
 
 # Audit system health
-./sieve doctor
+sieve doctor
 ```
 
 ## CLI Usage
