@@ -20,6 +20,7 @@ pub struct IngestOutcome {
     pub edges_added: u64
     pub entities_updated: u64
     pub fetched_items: Vec<sieve.model.Item>
+    pub partner_changes: Vec<sieve.model.PartnerChange> = []
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -247,10 +248,21 @@ priv fn sync_source_inner(
         }
         let entities: Vec<sieve.model.Entity> = parse_entity_csv(csv_body, src.tags.view_of(), now_ns)?
         let entities_count: u64 = entities.len()
+        let prev_entities: Vec<sieve.model.Entity> = try {
+            sieve.store.list_entities(mut store, "")?
+        } catch {
+            _ => [],
+        }
+        let changes: Vec<sieve.model.PartnerChange> = compute_partner_changes(prev_entities.view_of(), entities.view_of())
         try {
             sieve.store.upsert_entities_batch(mut store, entities.view_of())?
         } catch {
             e => fail IngestError.Store { message: format_store_error(e) },
+        }
+        if !changes.is_empty() {
+            let summary: str = "${src.name}: ${changes.len()} partner status change(s)"
+            let data_json: str = std.json.encode<Vec<sieve.model.PartnerChange>>(changes)
+            let _ = dispatch_webhooks(cfg, "partner_change", src.name, summary, data_json)
         }
         return IngestOutcome {
             source_name: src.name.clone(),
@@ -259,6 +271,7 @@ priv fn sync_source_inner(
             edges_added: 0u64,
             entities_updated: entities_count,
             fetched_items: [],
+            partner_changes: changes,
         }
     }
     if src.kind == "git_repo" {
@@ -305,6 +318,8 @@ pub fn sync_source(
             } catch {
                 _ => (),
             }
+            let err_msg: str = format_ingest_error(e)
+            let _ = dispatch_webhooks(cfg, "sync_error", src.name, err_msg, "{}")
             fail e
         },
     }

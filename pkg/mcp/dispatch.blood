@@ -88,10 +88,32 @@ priv fn run_content_action(
     }
 }
 
+priv fn last_published_age_hours(
+    mut store: sieve.store.Store,
+    page: str,
+    now_ns: i64,
+) -> Option<u64> needs { std.sys.Fs } {
+    let items: Vec<sieve.model.ContentItem> = try {
+        sieve.store.list_content(mut store, .Some(page.clone()), .Some("published"), 10u64)?
+    } catch {
+        _ => return .None,
+    }
+    let newest_ns: i64 = 0i64
+    for it in items {
+        if it.updated_at_ns > newest_ns {
+            newest_ns = it.updated_at_ns
+        }
+    }
+    if newest_ns <= 0i64 || now_ns < newest_ns {
+        return .None
+    }
+    .Some(((now_ns - newest_ns) / 3_600_000_000_000i64).to_u64())
+}
+
 priv fn run_mcp_ingest_hooks(
     cfg: sieve.config.SieveConfig,
     outcomes: [sieve.ingest.IngestOutcome],
-) -> str needs { std.sys.Env, std.sys.Fs } {
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs } {
     let notes: str = ""
     for i in 0u64..outcomes.len() {
         let o: view sieve.ingest.IngestOutcome = outcomes[i]
@@ -113,6 +135,7 @@ priv fn run_mcp_ingest_hooks(
         }
         for alert in alerts {
             notes.push("\n- [alert:${alert.topic}] ${alert.message}")
+            let _ = sieve.ingest.dispatch_webhooks(cfg, "alert", src.name, "[${alert.topic}] ${alert.message}", "{}")
         }
     }
     notes
@@ -212,6 +235,20 @@ priv fn run_action(
                 e => ("trends failed: $e", true),
             }
         },
+        .Perf { page, window_hours } => {
+            try {
+                let report: sieve.model.PerfReport = sieve.intel.compute_perf_report(
+                    mut store,
+                    cfg,
+                    page,
+                    window_hours,
+                    now_epoch,
+                )?
+                (format_perf_markdown(report), false)
+            } catch {
+                e => ("perf failed: $e", true),
+            }
+        },
         .Content { action: act, id, page, series, title, body, url, item_ids, handles } => {
             try {
                 let text: str = run_content_action(
@@ -232,11 +269,22 @@ priv fn run_action(
                 e => ("content failed: $e", true),
             }
         },
-        .Lint { text, page } => {
+        .Lint { text, page, algo } => {
             try {
                 let rules: sieve.config.LintRulesConfig = resolve_lint_rules(cfg, page)?
                 let blacklist: Vec<str> = sieve.store.blacklisted_handles(mut store)?
-                let report: sieve.model.LintReport = sieve.rules.lint_text(text, rules, blacklist)?
+                let last_age: Option<u64> = if algo && page is .Some(pname) {
+                    last_published_age_hours(mut store, pname, now_ns)
+                } else {
+                    .None
+                }
+                let report: sieve.model.LintReport = sieve.rules.lint_text_with_algo(
+                    text,
+                    rules,
+                    blacklist,
+                    algo,
+                    last_age,
+                )?
                 (format_lint_markdown(report), !report.ok)
             } catch {
                 sieve.config.ConfigError.Io { message, .. } => ("lint config error: $message", true),

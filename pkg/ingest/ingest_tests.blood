@@ -268,3 +268,81 @@ eco_a,MEDIUM,https://x.com/proj_a,https://x.com/proj_b,https://x.com/proj_c
     assert e3.partner_status == "active"
     assert e3.tags.len() == 2u64
 }
+
+test "compute_partner_changes detects new, expired, and blacklisted partner deltas" {
+    let existing: Vec<sieve.model.Entity> = [
+        sieve.model.Entity {
+            handle: "p_active",
+            name: "p_active",
+            tags: ["partners"],
+            entity_type: "project",
+            is_native: true,
+            is_vip: false,
+            is_official: false,
+            partner_status: "active",
+            followers: 0u64,
+            median_views: 0u64,
+            median_likes: 0u64,
+            notes: "",
+            updated_at_ns: 1i64,
+        },
+    ]
+    let incoming: Vec<sieve.model.Entity> = [
+        sieve.model.Entity {
+            handle: "p_active",
+            name: "p_active",
+            tags: ["partners"],
+            entity_type: "project",
+            is_native: true,
+            is_vip: false,
+            is_official: false,
+            partner_status: "expired",
+            followers: 0u64,
+            median_views: 0u64,
+            median_likes: 0u64,
+            notes: "",
+            updated_at_ns: 2i64,
+        },
+        sieve.model.Entity {
+            handle: "p_new",
+            name: "p_new",
+            tags: ["partners"],
+            entity_type: "project",
+            is_native: true,
+            is_vip: false,
+            is_official: false,
+            partner_status: "blacklisted",
+            followers: 0u64,
+            median_views: 0u64,
+            median_likes: 0u64,
+            notes: "",
+            updated_at_ns: 2i64,
+        },
+    ]
+    let changes: Vec<sieve.model.PartnerChange> = compute_partner_changes(existing.view_of(), incoming.view_of())
+    assert changes.len() == 2u64
+    assert changes[0].handle == "p_active"
+    assert changes[0].old_status == "active"
+    assert changes[0].new_status == "expired"
+    assert changes[1].handle == "p_new"
+    assert changes[1].old_status == "none"
+    assert changes[1].new_status == "blacklisted"
+}
+
+test "dispatch_webhooks delivers JSON payload to matching enabled webhook" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/hook", 200, "ok")
+        let cfg: sieve.config.SieveConfig = sieve.config.default_config()
+        cfg.webhooks.push(sieve.config.WebhookConfig {
+            name: "agent_wake",
+            url: "https://hook.test/hook",
+            events: ["partner_change"],
+            secret_env: .None,
+            enabled: true,
+        })
+        let sent_match: u64 = dispatch_webhooks(cfg, "partner_change", "partners_sheet", "1 change", "[]")
+        assert sent_match == 1u64
+        let sent_skip: u64 = dispatch_webhooks(cfg, "sync_error", "partners_sheet", "err", "{}")
+        assert sent_skip == 0u64
+    }
+}

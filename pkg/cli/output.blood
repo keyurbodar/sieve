@@ -182,3 +182,21 @@ pub fn format_doctor(r: sieve.model.DoctorReport, format: OutputFormat, pretty: 
         },
     }
 }
+
+pub fn format_perf(r: sieve.model.PerfReport, format: OutputFormat, pretty: bool) -> str {
+    match format {
+        .Markdown => sieve.mcp.format_perf_markdown(r),
+        .Json => if pretty {
+            std.json.encode_pretty<sieve.model.PerfReport>(r)
+        } else {
+            std.json.encode<sieve.model.PerfReport>(r)
+        },
+        .Compact => {
+            let out: str = "perf page=${r.page} handle=@${r.handle} window=${r.window_hours}h posts=${r.post_count} median_views=${r.median_views} breakout=${r.breakout_bps}bps quote/like=${r.quote_to_like_bps}bps\n"
+            for p in r.top_posts {
+                out.push("${p.views}  likes=${p.likes}  quotes=${p.quotes}  ${p.url}\n")
+            }
+            out
+        },
+    }
+}

@@ -1,0 +1,184 @@
+namespace sieve.intel
+
+priv fn preview_text(s: str, max_len: u64) -> str {
+    let clean: str = s.replace("\n", " ").replace("\r", " ").trim()
+    if clean.len() <= max_len {
+        return clean
+    }
+    let cut: u64 = clean.floor_char_boundary(max_len)
+    let out: str = clean[0u64..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    for i in 1u64..n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+/// Computes closed-loop distribution & engagement telemetry for a configured page's own posts
+/// over the last `window_hours` from local `sieve.db` (zero external API calls).
+pub fn compute_perf_report(
+    mut store: sieve.store.Store,
+    cfg: sieve.config.SieveConfig,
+    page_name: str,
+    window_hours: u64,
+    now_epoch: i64,
+) -> sieve.model.PerfReport needs { std.sys.Fs } fails { IntelError } {
+    let .Some(page) = sieve.config.find_page(cfg, page_name) else {
+        fail IntelError.UnknownPage { name: page_name.clone() }
+    }
+    let target_handle: str = normalize_handle(page.handle)
+    let since_epoch: i64 = now_epoch - (window_hours.to_i64() * 3600i64)
+
+    let all_items: Vec<sieve.model.Item> = try {
+        sieve.store.list_items_window(mut store, "", since_epoch, 2000u64)?
+    } catch {
+        e => fail IntelError.Store { message: "$e" },
+    }
+    let all_entities: Vec<sieve.model.Entity> = try {
+        sieve.store.list_entities(mut store, "")?
+    } catch {
+        e => fail IntelError.Store { message: "$e" },
+    }
+
+    let followers: u64 = 0u64
+    for ent in all_entities {
+        if normalize_handle(ent.handle) == target_handle {
+            followers = ent.followers
+            break
+        }
+    }
+
+    let page_items: Vec<sieve.model.Item> = []
+    for item in all_items {
+        if normalize_handle(item.author_handle) == target_handle {
+            page_items.push(item.clone())
+        }
+    }
+
+    let post_count: u64 = page_items.len()
+    let total_views: u64 = 0u64
+    let total_likes: u64 = 0u64
+    let total_quotes: u64 = 0u64
+    let total_replies: u64 = 0u64
+    let views_list: Vec<u64> = []
+    let hour_counts: Vec<u64> = Vec.filled<u64>(24u64, 0u64)
+    let hour_views: Vec<u64> = Vec.filled<u64>(24u64, 0u64)
+
+    for it in page_items {
+        total_views += it.views
+        total_likes += it.likes
+        total_quotes += it.quotes
+        total_replies += it.replies
+        views_list.push(it.views)
+        if it.created_at_epoch > 0i64 {
+            let h: u64 = ((it.created_at_epoch / 3600i64) % 24i64).to_u64()
+            if h < 24u64 {
+                hour_counts[h] = hour_counts[h] + 1u64
+                hour_views[h] = hour_views[h] + it.views
+            }
+        }
+    }
+
+    sort_u64_asc(mut views_list)
+    let median_views: u64 = if post_count == 0u64 {
+        0u64
+    } else {
+        views_list[post_count / 2u64]
+    }
+    let avg_views: u64 = if post_count == 0u64 { 0u64 } else { total_views / post_count }
+    let breakout_bps: u64 = if followers > 0u64 {
+        (median_views * 10_000u64) / followers
+    } else {
+        0u64
+    }
+    let quote_to_like_bps: u64 = if total_likes > 0u64 {
+        (total_quotes * 10_000u64) / total_likes
+    } else {
+        0u64
+    }
+    let reply_to_like_bps: u64 = if total_likes > 0u64 {
+        (total_replies * 10_000u64) / total_likes
+    } else {
+        0u64
+    }
+
+    let hour_buckets: Vec<sieve.model.PerfHourBucket> = []
+    for h in 0u64..24u64 {
+        if hour_counts[h] > 0u64 {
+            hour_buckets.push(sieve.model.PerfHourBucket {
+                hour_utc: h,
+                post_count: hour_counts[h],
+                avg_views: hour_views[h] / hour_counts[h],
+            })
+        }
+    }
+    // Sort hour_buckets descending by avg_views.
+    let hn: u64 = hour_buckets.len()
+    for i in 1u64..hn {
+        let cur = hour_buckets[i].clone()
+        let j: u64 = i
+        while j > 0u64 && hour_buckets[j - 1u64].avg_views < cur.avg_views {
+            hour_buckets[j] = hour_buckets[j - 1u64].clone()
+            j -= 1u64
+        }
+        hour_buckets[j] = cur
+    }
+    if hour_buckets.len() > 5u64 {
+        hour_buckets.truncate(5u64)
+    }
+
+    // Top 5 posts by views.
+    let ranked_posts: Vec<sieve.model.PerfPost> = []
+    for it in page_items {
+        ranked_posts.push(sieve.model.PerfPost {
+            id: it.id.clone(),
+            url: it.url.clone(),
+            views: it.views,
+            likes: it.likes,
+            retweets: it.retweets,
+            quotes: it.quotes,
+            replies: it.replies,
+            created_at_epoch: it.created_at_epoch,
+            text_preview: preview_text(it.text, 100u64),
+        })
+    }
+    let pn: u64 = ranked_posts.len()
+    for i in 1u64..pn {
+        let cur = ranked_posts[i].clone()
+        let j: u64 = i
+        while j > 0u64 && ranked_posts[j - 1u64].views < cur.views {
+            ranked_posts[j] = ranked_posts[j - 1u64].clone()
+            j -= 1u64
+        }
+        ranked_posts[j] = cur
+    }
+    if ranked_posts.len() > 5u64 {
+        ranked_posts.truncate(5u64)
+    }
+
+    sieve.model.PerfReport {
+        page: page.name.clone(),
+        handle: target_handle,
+        window_hours,
+        post_count,
+        followers,
+        total_views,
+        avg_views,
+        median_views,
+        breakout_bps,
+        quote_to_like_bps,
+        reply_to_like_bps,
+        best_hours: hour_buckets,
+        top_posts: ranked_posts,
+    }
+}

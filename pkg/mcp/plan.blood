@@ -5,6 +5,7 @@ pub const DEFAULT_QUERY_LIMIT: u64 = 20
 pub const MAX_QUERY_LIMIT: u64 = 1000
 pub const DEFAULT_GRAPH_WINDOW_HOURS: u64 = 168
 pub const DEFAULT_TRENDS_WINDOW_HOURS: u64 = 24
+pub const DEFAULT_PERF_WINDOW_HOURS: u64 = 720
 pub const MAX_WINDOW_HOURS: u64 = 8760
 
 /// One validated MCP tool call.
@@ -15,6 +16,7 @@ pub enum Action {
     Brief { page: str, series: str, window_hours: Option<u64> },
     Graph { tag: str, window_hours: u64 },
     Trends { tag: str, window_hours: u64 },
+    Perf { page: str, window_hours: u64 },
     Content {
         action: str,
         id: Option<str>,
@@ -26,7 +28,7 @@ pub enum Action {
         item_ids: Vec<str>,
         handles: Vec<str>,
     },
-    Lint { text: str, page: Option<str> },
+    Lint { text: str, page: Option<str>, algo: bool },
     Doctor,
 }
 
@@ -145,6 +147,11 @@ pub fn plan_tool_call(name: str, arguments: std.json.Value) -> Action fails { Pl
         let window_hours: u64 = read_optional_u64(arguments, "window_hours", MAX_WINDOW_HOURS)? ?? DEFAULT_TRENDS_WINDOW_HOURS
         return Action.Trends { tag, window_hours }
     }
+    if name == "perf" {
+        let page: str = read_required_str(arguments, "page")?
+        let window_hours: u64 = read_optional_u64(arguments, "window_hours", MAX_WINDOW_HOURS)? ?? DEFAULT_PERF_WINDOW_HOURS
+        return Action.Perf { page, window_hours }
+    }
     if name == "content" {
         let action: str = read_required_str(arguments, "action")?
         let valid: bool = action == "add" || action == "approve" || action == "publish"
@@ -167,7 +174,12 @@ pub fn plan_tool_call(name: str, arguments: std.json.Value) -> Action fails { Pl
     if name == "lint" {
         let text: str = read_required_raw_str(arguments, "text")?
         let page: Option<str> = read_optional_str(arguments, "page")?
-        return Action.Lint { text, page }
+        let algo: bool = if arguments.get_view("algo") is .Some(v) {
+            v.as_bool() ?? false
+        } else {
+            false
+        }
+        return Action.Lint { text, page, algo }
     }
     if name == "doctor" {
         return .Doctor

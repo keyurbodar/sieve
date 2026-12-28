@@ -82,6 +82,15 @@ pub struct LintRulesConfig {
 }
 
 @derive(Eq, Show)
+pub struct WebhookConfig {
+    pub name: str
+    pub url: str
+    pub events: Vec<str>
+    pub secret_env: Option<str>
+    pub enabled: bool
+}
+
+@derive(Eq, Show)
 pub struct SieveConfig {
     pub db: DbConfig
     pub server: ServerConfig
@@ -89,6 +98,7 @@ pub struct SieveConfig {
     pub lint_rules_file: Option<str>
     pub pages: Vec<PageConfig>
     pub sources: Vec<SourceConfig>
+    pub webhooks: Vec<WebhookConfig> = []
 }
 
 /// Returns the default configuration with zero hardcoded pages or sources.
@@ -110,6 +120,7 @@ pub fn default_config() -> SieveConfig {
         lint_rules_file: .None,
         pages: [],
         sources: [],
+        webhooks: [],
     }
 }
 
@@ -351,6 +362,17 @@ pub fn parse_config(text: str, origin: str) -> SieveConfig fails { ConfigError }
         sources.push(move src)
     }
 
+    let webhooks: Vec<WebhookConfig> = []
+    for ws in sections(doc, origin, "webhooks")? {
+        let wh = parse_webhook(ws)?
+        for seen in webhooks {
+            if seen.name == wh.name {
+                fail invalid_field(ws, "name", "a unique webhook name")
+            }
+        }
+        webhooks.push(move wh)
+    }
+
     SieveConfig {
         db: DbConfig {
             driver: get_text(db, "driver", d.db.driver)?,
@@ -368,6 +390,17 @@ pub fn parse_config(text: str, origin: str) -> SieveConfig fails { ConfigError }
         lint_rules_file,
         pages: move pages,
         sources: move sources,
+        webhooks: move webhooks,
+    }
+}
+
+priv fn parse_webhook(s: Section) -> WebhookConfig fails { ConfigError } {
+    WebhookConfig {
+        name: need_text(s, "name")?,
+        url: need_text(s, "url")?,
+        events: get_texts(s, "events", [])?,
+        secret_env: get_opt_text(s, "secret_env")?,
+        enabled: get_flag(s, "enabled", true)?,
     }
 }
 

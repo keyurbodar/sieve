@@ -93,9 +93,10 @@ priv fn split_csv_list(raw: Option<str>) -> Vec<str> {
 }
 
 priv fn run_on_ingest_hook(
+    cfg: sieve.config.SieveConfig,
     src: sieve.config.SourceConfig,
     items: [sieve.model.Item],
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some(script_path) = src.on_ingest else { return }
     if script_path.trim().is_empty() || items.is_empty() { return }
     let resolved: str = sieve.config.expand_tilde(script_path)
@@ -121,6 +122,7 @@ priv fn run_on_ingest_hook(
     }
     for alert in alerts {
         std.sys.Stdio.eprintln("sieve: alert [${alert.topic}] ${one_line(alert.message)}")
+        let _ = sieve.ingest.dispatch_webhooks(cfg, "alert", src.name, "[${alert.topic}] ${alert.message}", "{}")
     }
 }
 
@@ -178,14 +180,14 @@ priv fn run_sync(
         } catch {
             e => fail CliError.Failed { message: "sync $name: $e" },
         }
-        run_on_ingest_hook(src, outcome.fetched_items)
+        run_on_ingest_hook(cfg, src, outcome.fetched_items)
         print_result(p, format_outcomes([outcome], p))?
         return
     }
     let outcomes: Vec<sieve.ingest.IngestOutcome> = sieve.ingest.sync_all(mut store, cfg)
     for o in outcomes {
         if sieve.config.find_source(cfg, o.source_name) is .Some(src) {
-            run_on_ingest_hook(src, o.fetched_items)
+            run_on_ingest_hook(cfg, src, o.fetched_items)
         }
     }
     print_result(p, format_outcomes(outcomes, p))?
@@ -250,7 +252,7 @@ priv fn run_daemon(
             }
             if outcome is .Some(o) {
                 std.sys.Stdio.eprintln("sieve daemon: synced ${o.source_name} (added=${o.items_added})")
-                run_on_ingest_hook(src, o.fetched_items)
+                run_on_ingest_hook(cfg, src, o.fetched_items)
             }
         }
         std.sys.Clock.sleep(std.time.millis(tick_ms))
@@ -468,6 +470,15 @@ priv fn run_command(args: SieveArgs) -> u8 needs {
             print_result(p, format_trends(report, p.format, p.tty))?
             0
         },
+        .Perf { page, window } => {
+            let report: sieve.model.PerfReport = try {
+                sieve.intel.compute_perf_report(mut store, cfg, page, window, now_epoch)?
+            } catch {
+                e => fail CliError.Failed { message: "perf: $e" },
+            }
+            print_result(p, format_perf(report, p.format, p.tty))?
+            0
+        },
         .Brief { page, series, window } => {
             let report: sieve.model.BriefReport = try {
                 sieve.intel.generate_brief(mut store, cfg, page, series, window, now_ns)?
@@ -481,7 +492,7 @@ priv fn run_command(args: SieveArgs) -> u8 needs {
             run_content_verb(mut store, verb, p)?
             0
         },
-        .Lint { file, page } => {
+        .Lint { file, page, algo } => {
             let text: str = try {
                 std.sys.Fs.read_text(file)?
             } catch {
@@ -494,8 +505,26 @@ priv fn run_command(args: SieveArgs) -> u8 needs {
             } catch {
                 e => fail CliError.Failed { message: "blacklist: $e" },
             }
+            let last_age: Option<u64> = if algo && page is .Some(pname) {
+                let pub_items: Vec<sieve.model.ContentItem> = try {
+                    sieve.store.list_content(mut store, .Some(pname.clone()), .Some("published"), 10u64)?
+                } catch {
+                    _ => [],
+                }
+                let newest_ns: i64 = 0i64
+                for it in pub_items {
+                    if it.updated_at_ns > newest_ns { newest_ns = it.updated_at_ns }
+                }
+                if newest_ns > 0i64 && now_ns >= newest_ns {
+                    .Some(((now_ns - newest_ns) / 3_600_000_000_000i64).to_u64())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
             let report: sieve.model.LintReport = try {
-                sieve.rules.lint_text(text, rules, blacklist)?
+                sieve.rules.lint_text_with_algo(text, rules, blacklist, algo, last_age)?
             } catch {
                 e => fail CliError.Failed { message: "lint: $e" },
             }

@@ -103,6 +103,13 @@ pub enum Verb {
         @cli.Command(default: "24", help: "Lookback window in hours")
         window: u64,
     },
+    /// Compute closed-loop distribution and engagement telemetry for a page.
+    Perf {
+        @cli.Command(positional: true, help: "Configured page name")
+        page: str,
+        @cli.Command(default: "720", help: "Lookback window in hours (default 720 = 30d)")
+        window: u64,
+    },
     /// Build a full pre-clustered editorial dossier for a page and series.
     Brief {
         @cli.Command(positional: true, help: "Configured page name")
@@ -118,8 +125,10 @@ pub enum Verb {
     Lint {
         @cli.Command(positional: true, help: "Path to draft file")
         file: str,
-        @cli.Command(help: "Optional page name for page-scoped rules")
+        @cli.Command(help: "Optional page name for page-scoped rules and spacing check")
         page: Option<str>,
+        @cli.Command(help: "Include pre-flight X distribution checks (hook, whitespace, links, hashtags, spacing)")
+        algo: bool,
     },
     /// Compare two text or tierlist files.
     Diff {
@@ -152,7 +161,7 @@ pub struct GlobalArgs {
 
 /// Config-driven media intelligence, attention-graph, and editorial engine.
 @derive(cli.Command, Eq, Show)
-@cli.Command(name: "sieve", about: "Config-driven media intelligence, attention-graph, and editorial engine", version: "0.1.0")
+@cli.Command(name: "sieve", about: "Config-driven media intelligence, attention-graph, and editorial engine", version: "0.2.0")
 pub struct SieveArgs {
     pub global: GlobalArgs
     pub verb: Verb

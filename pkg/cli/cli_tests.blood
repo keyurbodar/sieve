@@ -42,7 +42,7 @@ test "graph, trends, brief, lint, diff, and mcp subcommands parse" {
         series: "daily",
         window: .Some(72),
     }
-    assert parsed("lint draft.md --page main")?.verb == Verb.Lint { file: "draft.md", page: .Some("main") }
+    assert parsed("lint draft.md --page main")?.verb == Verb.Lint { file: "draft.md", page: .Some("main"), algo: false }
     assert parsed("diff a.md b.md --tierlist")?.verb == Verb.Diff {
         old_file: "a.md",
         new_file: "b.md",

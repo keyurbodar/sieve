@@ -47,9 +47,10 @@ sieve doctor
 ./sieve query "<fts_query>" [--limit 20]
 ./sieve sql "SELECT source_name, COUNT(*) AS n FROM items GROUP BY source_name"
 
-# Intelligence
+# Intelligence & Telemetry
 ./sieve graph <TAG> [--window 168]
 ./sieve trends <TAG> [--window 168]
+./sieve perf <PAGE> [--window 720]
 ./sieve brief <PAGE> <SERIES> [--window 24]
 
 # Editorial ledger & fail-closed lint
@@ -58,8 +59,8 @@ sieve doctor
 ./sieve content publish <ID> --url "<URL>"
 ./sieve content reject <ID>
 ./sieve content list [--page <PAGE>] [--status draft|approved|published|rejected]
-./sieve lint <FILE> [--page <PAGE>]
-./sieve diff <OLD_FILE> <NEW_FILE>
+./sieve lint <FILE> [--page <PAGE>] [--algo]
+./sieve diff <OLD_FILE> <NEW_FILE> [--tierlist]
 
 # Daemon & MCP server
 ./sieve daemon
@@ -71,14 +72,15 @@ Global flags: `--config <PATH>` and `--format markdown|json|compact`.
 
 ## MCP Tools
 
-1. `sync` - refresh one source or all enabled sources (runs Lua `on_ingest` hooks)
+1. `sync` - refresh one source or all enabled sources (runs Lua `on_ingest` hooks and outbound webhooks)
 2. `query` - offline FTS5 search over local history
 3. `brief` - pre-clustered editorial dossier with coverage/blacklist/cooldown gates
 4. `graph` - attention graph rankings, 2-hop alpha discovery, and debate SCCs
 5. `trends` - surging terms, heavy hitters, and breakout items
-6. `content` - add, approve, publish, reject, or list editorial ledger entries
-7. `lint` - fail-closed anti-slop and blacklist verification
-8. `doctor` - 7-check health and completeness audit
+6. `perf` - closed-loop own-page distribution telemetry (views/followers breakout, quote/reply ratios, best UTC hours)
+7. `content` - add, approve, publish, reject, or list editorial ledger entries
+8. `lint` - fail-closed anti-slop, blacklist, and optional `--algo` pre-flight distribution checks
+9. `doctor` - 7-check health and completeness audit
 
 ## Configuration
 
@@ -86,7 +88,8 @@ Default config path: `~/.config/sieve/sieve.toml` (override with `SIEVE_CONFIG` 
 
 - `[[pages]]`: define media pages (`name`, `handle`, `tag`, `recap_window_hours`, `bullet`, `min_followers`, `spotlight_cooldown_days`, optional `rules_file` and `template_dir`).
 - `[[sources]]`: define sources (`name`, `kind` = `x_list|x_search|x_user|x_articles|rss|csv_sheet|git_repo`, `target`, `cron`, `tags`, `weight`, `limit`, optional `on_ingest` Lua hook and `[[sources.headers]]`).
-- `lint_rules_file`: path to external TOML rules (`forbid_em_dash`, `banned_substrings`, `banned_regexes`, `max_length`).
+- `[[webhooks]]`: outbound HTTPS webhooks (`name`, `url`, `events` = `["alert", "partner_change", "sync_error"]`, optional `secret_env` for HMAC-SHA256 `X-Sieve-Signature`).
+- `lint_rules_file`: path to external TOML rules (`forbid_em_dash`, `banned_substrings`, `banned_regexes`, `max_handle_repeats`).
 
 ## Hosting
 

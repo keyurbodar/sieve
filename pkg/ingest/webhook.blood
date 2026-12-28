@@ -1,0 +1,116 @@
+namespace sieve.ingest
+
+// Partner status delta detection and outbound webhook delivery (with optional HMAC-SHA256 signing).
+
+pub fn compute_partner_changes(
+    existing: [sieve.model.Entity],
+    incoming: [sieve.model.Entity],
+) -> Vec<sieve.model.PartnerChange> {
+    let prev_map: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..existing.len {
+        let h: str = normalize_handle(existing[i].handle)
+        if !h.is_empty() {
+            prev_map.insert(h, ascii_lower(existing[i].partner_status))
+        }
+    }
+    let changes: Vec<sieve.model.PartnerChange> = []
+    let seen: Set<str> = Set.new<str>()
+    for i in 0u64..incoming.len {
+        let h: str = normalize_handle(incoming[i].handle)
+        if h.is_empty() || !seen.insert(h.clone()) {
+            continue
+        }
+        let next_st: str = ascii_lower(incoming[i].partner_status)
+        if next_st != "active" && next_st != "expired" && next_st != "blacklisted" {
+            continue
+        }
+        let old_st: str = prev_map.lookup(h) ?? "none"
+        if old_st != next_st {
+            changes.push(sieve.model.PartnerChange {
+                handle: h,
+                old_status: old_st,
+                new_status: next_st,
+            })
+        }
+    }
+    changes
+}
+
+priv fn hex_digest(bytes: [u8; 32]) -> str {
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b: u8 = bytes[i]
+        out.push_byte(hex_chars[(b >> 4u8).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0fu8).to_u64()])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn webhook_wants_event(wh: sieve.config.WebhookConfig, event_type: str) -> bool {
+    if wh.events.is_empty() {
+        return true
+    }
+    for ev in wh.events {
+        if ev == "*" || ev == event_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatches an outbound JSON webhook to all matching enabled `[[webhooks]]` endpoints.
+/// Returns the number of webhooks that answered with HTTP 2xx.
+pub fn dispatch_webhooks(
+    cfg: sieve.config.SieveConfig,
+    event_type: str,
+    source_name: str,
+    summary: str,
+    data_json: str,
+) -> u64 needs { http.Client, std.sys.Env } {
+    if cfg.webhooks.is_empty() {
+        return 0u64
+    }
+    let ev_j: str = std.json.encode<str>(event_type)
+    let src_j: str = std.json.encode<str>(source_name)
+    let sum_j: str = std.json.encode<str>(summary)
+    let safe_data: str = if data_json.trim().is_empty() { "{}" } else { data_json }
+    let body: str = "{\"event\":$ev_j,\"source\":$src_j,\"summary\":$sum_j,\"data\":$safe_data}"
+    let body_bytes: [u8] = body
+
+    let delivered: u64 = 0u64
+    for wh in cfg.webhooks {
+        if !wh.enabled || wh.url.trim().is_empty() || !webhook_wants_event(wh, event_type) {
+            continue
+        }
+        let req: http.ClientRequest = http.ClientRequest.post(wh.url)
+        req = try {
+            req.with_header("Content-Type", "application/json")?
+        } catch {
+            _ => continue,
+        }
+        if wh.secret_env is .Some(env_name) && !env_name.trim().is_empty() {
+            if std.sys.Env.var(env_name) is .Some(secret) && !secret.is_empty() {
+                let key_bytes: [u8] = secret
+                let mac: [u8; 32] = std.crypto.hmac_sha256(key_bytes, body_bytes)
+                let sig: str = "sha256=${hex_digest(mac)}"
+                req = try {
+                    req.with_header("X-Sieve-Signature", sig)?
+                } catch {
+                    _ => continue,
+                }
+            }
+        }
+        let req_with_body: http.ClientRequest = req.with_json_body(body)
+        let ok: bool = try {
+            let _ = http.Client.execute(req_with_body)?.filter_status_ok()?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            delivered += 1u64
+        }
+    }
+    delivered
+}

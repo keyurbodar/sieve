@@ -198,3 +198,35 @@ pub fn format_doctor_markdown(r: sieve.model.DoctorReport) -> str {
     }
     out.to_str() ?? ""
 }
+
+/// Renders a `PerfReport` as Markdown.
+pub fn format_perf_markdown(r: sieve.model.PerfReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    push_line(mut out, "# Perf: ${r.page} (@${r.handle})")
+    push_line(
+        mut out,
+        "window: ${r.window_hours}h · posts: ${r.post_count} · followers: ${r.followers} · median_views: ${r.median_views} · avg_views: ${r.avg_views}",
+    )
+    push_line(
+        mut out,
+        "breakout_ratio: ${r.breakout_bps}bps · quote/like: ${r.quote_to_like_bps}bps · reply/like: ${r.reply_to_like_bps}bps",
+    )
+    if !r.best_hours.is_empty() {
+        out.push_byte('\n')
+        push_line(mut out, "## Best Posting Hours (UTC)")
+        for b in r.best_hours {
+            push_line(mut out, "- ${b.hour_utc}:00 UTC · posts ${b.post_count} · avg_views ${b.avg_views}")
+        }
+    }
+    if !r.top_posts.is_empty() {
+        out.push_byte('\n')
+        push_line(mut out, "## Top Posts (${r.top_posts.len()})")
+        for p in r.top_posts {
+            push_line(mut out, "- **${p.views} views** (likes ${p.likes} · quotes ${p.quotes} · replies ${p.replies}) ${p.url}")
+            if !p.text_preview.is_empty() {
+                push_line(mut out, "  ${p.text_preview}")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}

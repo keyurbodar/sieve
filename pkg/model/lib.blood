@@ -204,3 +204,47 @@ pub struct DoctorReport {
     pub content_count: u64
     pub checks: Vec<DoctorCheck>
 }
+
+@derive(Eq, Show, std.Json)
+pub struct PartnerChange {
+    pub handle: str
+    pub old_status: str
+    pub new_status: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfPost {
+    pub id: str
+    pub url: str
+    pub views: u64
+    pub likes: u64
+    pub retweets: u64
+    pub quotes: u64
+    pub replies: u64
+    pub created_at_epoch: i64
+    pub text_preview: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfHourBucket {
+    pub hour_utc: u64
+    pub post_count: u64
+    pub avg_views: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfReport {
+    pub page: str
+    pub handle: str
+    pub window_hours: u64
+    pub post_count: u64
+    pub followers: u64
+    pub total_views: u64
+    pub avg_views: u64
+    pub median_views: u64
+    pub breakout_bps: u64
+    pub quote_to_like_bps: u64
+    pub reply_to_like_bps: u64
+    pub best_hours: Vec<PerfHourBucket>
+    pub top_posts: Vec<PerfPost>
+}

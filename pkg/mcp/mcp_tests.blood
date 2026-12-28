@@ -31,7 +31,7 @@ test "tools/list returns all 8 tools in order" {
     let doc: std.json.Value = std.json.decode<std.json.Value>(r)?
     let .Some(result) = doc.get_view("result") else { assert false; return }
     let .Some(tools) = result.get_view("tools") else { assert false; return }
-    assert tools.len() == 8
+    assert tools.len() == 9
     for i in 0..tools.len() {
         let .Some(tool) = tools.at_view(i) else { assert false; return }
         let .Some(name) = tool.get_view("name") else { assert false; return }
@@ -75,6 +75,7 @@ test "plan_tool_call validates all 8 tool schemas" {
     assert plan_json("lint", "{\"text\":\"draft body\",\"page\":\"main\"}")? == Action.Lint {
         text: "draft body",
         page: .Some("main"),
+        algo: false,
     }
     assert plan_json("doctor", "{}")? == Action.Doctor
     let c: Action = plan_json("content", "{\"action\":\"add\",\"page\":\"main\",\"series\":\"daily\",\"title\":\"T\",\"item_ids\":[\"1\",\"2\"]}")?

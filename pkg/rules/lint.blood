@@ -148,3 +148,112 @@ pub fn lint_text(
         issues,
     }
 }
+
+/// Pre-flight distribution checks grounded in X ranking signals (hook/dwell, read-through
+/// whitespace, external link placement, hashtag stuffing, and author-diversity spacing).
+pub fn lint_algo(
+    text: str,
+    last_published_age_hours: Option<u64>,
+) -> Vec<sieve.model.LintIssue> {
+    let issues: Vec<sieve.model.LintIssue> = []
+    let lines: Vec<str> = text.lines()
+
+    // 1. Hook length before the fold (not_dwelled / instant-scroll risk).
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if !trimmed.is_empty() {
+            if trimmed.len() > 140u64 {
+                issues.push(sieve.model.LintIssue {
+                    severity: "warning",
+                    rule: "algo_hook_length",
+                    line: i + 1u64,
+                    message: "Opening hook is ${trimmed.len()} chars (>140); tighten above-the-fold line to reduce instant skips",
+                })
+            }
+            break
+        }
+    }
+
+    // 2. Wall-of-text check (>4 consecutive non-empty lines hurts read-through).
+    let run: u64 = 0u64
+    let flagged_wall: bool = false
+    let hashtag_count: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() {
+            run = 0u64
+            continue
+        }
+        run += 1u64
+        if run == 5u64 && !flagged_wall {
+            flagged_wall = true
+            issues.push(sieve.model.LintIssue {
+                severity: "warning",
+                rule: "algo_wall_of_text",
+                line: i + 1u64,
+                message: "5+ consecutive non-empty lines without whitespace; add blank lines for dwell and read-through",
+            })
+        }
+        // 3. External link in main post body.
+        if trimmed.contains("http://") || trimmed.contains("https://") {
+            issues.push(sieve.model.LintIssue {
+                severity: "warning",
+                rule: "algo_external_link",
+                line: i + 1u64,
+                message: "External link in main post body; consider moving links to a self-reply",
+            })
+        }
+        // Count hashtags.
+        let b: [u8] = trimmed
+        for j in 0u64..b.len {
+            if b[j] == '#' && (j == 0u64 || b[j - 1u64] <= ' ') && j + 1u64 < b.len && b[j + 1u64] > ' ' {
+                hashtag_count += 1u64
+            }
+        }
+    }
+
+    if hashtag_count > 2u64 {
+        issues.push(sieve.model.LintIssue {
+            severity: "warning",
+            rule: "algo_hashtag_stuffing",
+            line: 1u64,
+            message: "Found $hashtag_count hashtags (>2); keep hashtags minimal to avoid visibility filtering",
+        })
+    }
+
+    // 4. Author-diversity spacing check.
+    if last_published_age_hours is .Some(hrs) && hrs < 3u64 {
+        issues.push(sieve.model.LintIssue {
+            severity: "warning",
+            rule: "algo_author_diversity",
+            line: 1u64,
+            message: "Last published post on this page was ${hrs}h ago (<3h); space posts to avoid author-diversity decay",
+        })
+    }
+
+    issues
+}
+
+pub fn lint_text_with_algo(
+    text: str,
+    rules: sieve.config.LintRulesConfig,
+    blacklisted_handles: [str],
+    include_algo: bool,
+    last_published_age_hours: Option<u64>,
+) -> sieve.model.LintReport fails { RulesError } {
+    let report: sieve.model.LintReport = lint_text(text, rules, blacklisted_handles)?
+    if !include_algo {
+        return report
+    }
+    let algo_issues: Vec<sieve.model.LintIssue> = lint_algo(text, last_published_age_hours)
+    for issue in move algo_issues {
+        if issue.severity == "error" {
+            report.errors += 1u64
+        } else {
+            report.warnings += 1u64
+        }
+        report.issues.push(move issue)
+    }
+    report.ok = report.errors == 0u64
+    report
+}
